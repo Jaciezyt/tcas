@@ -56,7 +56,13 @@ pub fn global_list(cfg: &GlobalConfig, home: &Home) -> (Vec<ExemptDir>, Vec<Stri
             push(&mut out, Path::new("/dev/shm"), "/dev/shm", tmp_src);
         }
         push(&mut out, &home.dir, &tilde(&home.dir, uhome.as_deref()), "built-in: tcas's own directory");
+        if let Some(a) = std::env::var_os("ATC_HOME").filter(|a| !a.is_empty()) {
+            let a = PathBuf::from(a);
+            let written = tilde(&a, uhome.as_deref());
+            push(&mut out, &a, &written, "built-in: atc directory");
+        }
         if let Some(h) = &uhome {
+            push(&mut out, &h.join(".atc"), "~/.atc", "built-in: atc directory");
             for d in [".claude", ".gemini", ".codex"] {
                 push(&mut out, &h.join(d), &format!("~/{d}"), "built-in: harness directory");
             }
@@ -107,7 +113,7 @@ mod tests {
         assert!(tcas_core::exempt::find(&list, &format!("{real}/x")).is_some());
         assert!(tcas_core::exempt::find(&list, "/tmp/x").is_some());
         if let Some(uh) = user_home() {
-            for d in [".claude", ".gemini", ".codex"] {
+            for d in [".atc", ".claude", ".gemini", ".codex"] {
                 let p = format!("{}/{d}/brain/x", uh.to_string_lossy());
                 assert!(tcas_core::exempt::find(&list, &p).is_some(), "missing built-in exempt for {d}");
             }
