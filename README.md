@@ -2,11 +2,11 @@
 
 **Collision avoidance for coding agents that share a checkout.**
 
-[中文](README.zh-CN.md)
+[中文](README.zh-CN.md) | [User Guide (Chinese)](docs/guide/README.md)
 
-Run several Claude Code or Antigravity CLI sessions in the same repository and sooner or later two of them edit the same file, or one runs `git add -A`, `git stash` or `git checkout .` over the other's half-finished work. TCAS stops that. It gives every file **one writer at a time**: a session that tries to change a file another session is working on is refused on the spot, told who holds it and why, and can wait for it in the background while it gets on with something else.
+Run several Claude Code or Antigravity CLI (AGY) sessions in the same repository and sooner or later two of them edit the same file, or one runs `git add -A`, `git stash` or `git checkout .` over the other's half-finished work. TCAS stops that. It gives every file **one writer at a time**: a session that tries to change a file another session is working on is refused on the spot, told who holds it and why, and can wait for it in the background while it gets on with something else.
 
-```
+```text
 tcas: src/auth/session.ts is leased by another session (claude:7958…, since 14:02).
   Their brief: "Fix the login redirect loop in src/auth"
 It has uncommitted work in progress. Do not modify it by any other means, including Bash.
@@ -19,14 +19,24 @@ To wait for it, run this as a background command (Bash tool, run_in_background):
 
 ## Features
 
-- **Leases on files and directories.** A session takes a file's lease the first time it edits it; nothing to learn for the agent. Before a larger change it can claim a whole directory up front, all or nothing, with a one-line `--brief` that other sessions see.
-- **Refused before the write, not after.** Edit tools are checked in the harness's `PreToolUse` hook. If tcasd is unreachable, edits inside a workspace are refused rather than let through.
+- **Leases on files and directories.** A session takes a file's lease the first time it edits it in `auto` mode (or must claim it up front in `strict` mode). Before a larger change it can claim a whole directory up front, all or nothing, with a one-line `--brief` that other sessions see.
+- **Refused before the write, not after.** Edit tools are checked in the harness's `PreToolUse` hook. If `tcasd` is unreachable, edits and commands inside a workspace are refused rather than let through.
 - **Waiting without blocking.** `tcas lease wait` runs as a background command; the session is woken when the lease is granted. Deadlocks between waiting sessions are detected and broken.
-- **Shell commands are covered too.** A command guard refuses `git add -A`, `git commit -a`, `git stash`, `git reset --hard`, branch switches and the like while others hold leases in that checkout (it reads through `cd`, `bash -c`, `env`, aliases and more). Git hooks catch the same operations however they were started, and each Bash call is reconciled afterwards to see which files it changed.
-- **Commits that take only your files.** `tcas commit` commits the files this session changed, one commit per checkout, leaving other sessions' staged files alone. Committing releases the leases.
+- **Shell commands are covered too.** A command guard refuses `git add -A`, `git commit -a`, `git stash`, `git reset --hard`, branch switches and the like while others hold leases in that checkout (it reads through `cd`, `bash -c`, `env`, aliases and more). Git hooks catch the same operations however they were started, and each Bash/`run_command` call is reconciled afterwards to see which files it changed.
+- **Commits that take only your files.** `tcas commit` commits only the files this session changed (`git commit --only`), one commit per checkout, leaving other sessions' staged files alone. Committing releases clean implicit and waited file leases.
 - **Leases let go on their own.** A lease on a clean file gives way to the next session that asks; explicit leases yield after 30 minutes unused, or once their holder has committed and ended its turn. A file with uncommitted changes never changes hands by itself.
-- **Works with how you already work.** One checkout or several, repositories nested inside a folder, worktrees, submodules, sibling directories in one workspace—plus extra directories attached by the harness (`--add-dir`, `/add-dir`, or multi-root workspace paths) are automatically added to an open workspace. Git-ignored files, temporary directories and the harnesses' own directories are left alone.
+- **Works with how you already work.** One checkout or several, repositories nested inside a folder, worktrees, submodules, sibling directories in one workspace, plus extra directories attached by the harness (`--add-dir`, `/add-dir`, `.claude/settings*.json` `permissions.additionalDirectories`, or AGY `workspacePaths`) are automatically added to an open workspace. Git-ignored files, temporary directories, `~/.tcas`, `~/.atc` (`$ATC_HOME`) and the harnesses' own directories (`~/.claude`, `~/.gemini`, `~/.codex`) are exempt by default.
 - **Measurable.** Every lease change is an event; `tcas stats` reports contention, waits, overreach and how often agents claimed files before editing them.
+
+## Harness Support
+
+| Harness | Status | Requirements |
+|---|---|---|
+| **Claude Code** | Built-in plugin (`tcas plugin install claude`) | Claude Code `>= 2.1.295` (tested `2.1.327 - 2.1.331`) |
+| **Antigravity CLI (AGY)** | Built-in plugin (`tcas plugin install agy`) | `agy >= 1.5.16` (tested `1.5.16`), `tcas` on `PATH` |
+| **Codex** | Planned (no built-in plugin yet) | Not yet supported by `tcas plugin install` |
+
+TCAS also integrates cleanly with [ATC](https://github.com/Jaciezyt/atc) in `shared` checkout mode, where `atcd` pre-acquires per-task leases using deterministic `TCAS_SESSION` IDs and lands each task with `tcas commit`.
 
 ## Install
 
@@ -46,7 +56,7 @@ tcas plugin install agy
 tcas doctor                          # checks the daemon, plugins, git hooks and configuration
 ```
 
-Restart running sessions so they load the plugin. The plugin holds only hook configuration, a small script that forwards to your installed `tcas`, and usage notes for the agent; upgrading `tcas` does not require reinstalling it.
+Restart running sessions so they load the plugin. The plugin holds only hook configuration, a small forwarding script (`bin/tcas`) that invokes your installed `tcas`, and usage notes (`skills/tcas/SKILL.md`) for the agent; upgrading `tcas` does not require reinstalling the plugin (stop the old daemon with `tcas daemon stop` after upgrading). For AGY, make sure `tcas` itself is on your `PATH` (AGY's `run_command` does not add plugin `bin/` directories to `PATH`).
 
 ## Quick start
 
@@ -81,47 +91,49 @@ src/auth/session.ts  src/auth/ leased by claude:7958a1b2 since 14:02 (cli, dir, 
                        their brief: "Fix the login redirect loop in src/auth"
 ```
 
-Your own edits are not restricted. Your commits are checked, though: if a commit would include a file a session is still changing, the git hook refuses it and names the file. Commit only your own paths, or override once with `TCAS_ALLOW=1 git commit …`.
+Your own edits are not restricted. Your commits, rebases and stashes are checked by default: if a commit would include a file an active session is still changing, the git hook refuses it and names the file. Commit only your own paths, or override once with `TCAS_ALLOW=1 git commit …`.
 
 ## Commands
 
 | Command | Who | What it does |
 |---|---|---|
-| `tcas workspace open [dir…]` | user, agent | Start protecting a checkout or a folder of checkouts |
-| `tcas workspace add <dir>` / `remove <dir>` | user, agent | Add or remove a sibling directory or an outside worktree |
-| `tcas workspace close` | user, agent | Stop protecting a workspace (an agent only one it opened, once empty) |
-| `tcas workspace list` | anyone | List workspaces and who opened them |
+| `tcas workspace open [dir…] [--strict] [--no-git-hooks]` | user, agent (limited) | Start protecting a checkout or a folder of checkouts |
+| `tcas workspace add <dir…>` / `remove <dir> [--force]` | user, agent (limited) | Add or remove a sibling directory or an outside worktree |
+| `tcas workspace close [path] [--force]` | user, agent (own, empty) | Stop protecting a workspace |
+| `tcas workspace list` | anyone | List workspaces, roots, mode and who opened them |
 | `tcas workspace set mode auto\|strict` | user | `strict`: sessions must claim files before editing them |
-| `tcas status` | anyone | Sessions, their leases, stalled and orphaned leases, unattributed changes |
-| `tcas lease acquire <path…> --brief "…"` | agent | Claim files or directories up front, all or nothing |
-| `tcas lease wait <path…> --brief "…"` | agent | Wait until all of them can be granted (run in the background) |
+| `tcas status [--workspace <ws>]` | anyone | Sessions, their leases, stalled and orphaned leases, unattributed changes |
+| `tcas lease acquire <path…> [--brief "…"]` | agent | Claim files or directories up front, all or nothing |
+| `tcas lease wait <path…> [--timeout <secs>] [--brief "…"]` | agent | Wait until all of them can be granted (run in the background) |
 | `tcas lease release [<path…>\|--all]` | agent | Give leases back |
-| `tcas lease list` / `who <path…>` | anyone | Who holds what, and why a path is not managed |
+| `tcas lease list [--all]` / `who <path…>` | anyone | Who holds what, and why a path is not managed |
 | `tcas lease grant` / `transfer` / `release --force` | user | Hand out, move or revoke a session's leases |
 | `tcas commit -m "…" [<path…>]` | agent | Commit only this session's changed files |
-| `tcas session list` | anyone | Sessions and what they hold |
+| `tcas session list [--all]` | anyone | Sessions and what they hold |
 | `tcas session end <session>` | user | End a session by hand |
-| `tcas log` / `tcas stats` | anyone | The event log; contention and usage statistics |
+| `tcas log` / `tcas stats` | anyone | Event log (`-n`, `--follow`, `--session`, `--path`, `--all`); contention and usage statistics (`--since`, `--until`, `--repo`) |
 | `tcas exempt list` | anyone | Directories TCAS never manages, and why |
-| `tcas exempt add` / `remove <dir>` | user | Change that list |
-| `tcas plugin install <harness>` / `tcas doctor` | user | Install plugins; check the installation |
-| `tcas daemon start\|stop\|status` | user | Control `tcasd` (it starts by itself when needed) |
+| `tcas exempt add` / `remove <dir>` | user | Change the global exempt list |
+| `tcas git-hooks install\|remove\|status [repo]` | user (`status`: anyone) | Manage TCAS's config-based git hooks per checkout |
+| `tcas plugin install <claude\|agy>` / `path <claude\|agy>` | user (`path`: anyone) | Install plugins or print plugin directory path |
+| `tcas daemon start\|stop\|status` | user (`start`/`status`: anyone) | Control `tcasd` (it starts by itself when needed) |
+| `tcas doctor` / `tcas whoami` | anyone | Check installation health; show caller identity (`user` or session ID) |
 
-Every command takes `--json`. Exit codes: `0` success, `1` error, `3` lease denied, `4` wait timed out, `5` deadlock, `6` user-only command.
+Every command takes `--json`. Exit codes: `0` success, `1` error (or `daemon status` when not running), `3` lease denied, `4` wait timed out, `5` deadlock, `6` user-only command.
 
-TCAS tells an agent what it may do. Commands that only add protection or only read are open to agents (and hooks approve the safe ones automatically); commands that could be used to get around another session's lease are the user's alone. A session is recognized by its environment and by its ancestor processes, so clearing environment variables does not make an agent the user.
+TCAS tells an agent what it may do. Commands that only add protection or only read are open to agents (and hooks approve the safe ones automatically); commands that could be used to get around another session's lease are the user's alone. A session is recognized by its environment (`TCAS_SESSION`, `CLAUDE_CODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`) and by its ancestor processes, so clearing environment variables does not make an agent the user.
 
 ## How it works
 
-```
+```text
  your terminal           harness session A          harness session B
    │ tcas …                │ plugin hooks              │ plugin hooks
    │                       │ tcas hook / tcas lease …  │
    └──────────┬────────────┴─────────────┬─────────────┘
               │  Unix socket ~/.tcas/tcasd.sock
         ┌─────▼──────────────────────────────────────┐
-        │ tcasd: workspaces · sessions · leases ·    │  ~/.tcas/tcas.db (SQLite)
-        │        waits · event log                   │
+        │ tcasd: workspaces, sessions, leases,       │  ~/.tcas/tcas.db (SQLite)
+        │        waits, event log                    │
         └─────┬──────────────────────────────────────┘
               │ git status, check-ignore (read-only)
         your checkouts (shared by you and every session)
@@ -131,11 +143,9 @@ TCAS tells an agent what it may do. Commands that only add protection or only re
 - **`tcasd`** is a per-user daemon. It keeps the lease table in SQLite and makes every decision in one transaction. It never writes to your working tree; the only thing it changes in a repository is one `include.path` line in `.git/config` for the git hooks.
 - **Edits** are checked before they happen (`PreToolUse`). **Shell commands** cannot be stopped from writing files, so they get three layers: the command guard before the command runs, git hooks for commits, rebases and stashes, and a git-status snapshot before and after each call to see what changed. A write to a file someone else holds is reported to both sessions, never reverted.
 
-The full design, the rules and the reasoning behind them are in [`docs/v1/`](docs/v1/README.md) (Chinese).
-
 ## Configuration
 
-Defaults work without any configuration. Global settings live in `~/.tcas/config.toml`; per-workspace settings in a `.tcas.toml` at the workspace root, which you can commit:
+Defaults work without any configuration. Global settings live in `~/.tcas/config.toml`; per-workspace settings in a `.tcas.toml` at the workspace's first root, which you can commit:
 
 ```toml
 mode = "auto"                         # auto | strict (claim before editing)
@@ -148,10 +158,10 @@ explicit_idle_secs = 1800             # an unused explicit lease may yield after
 max_dir_files = 200                   # largest directory a session may claim at once
 
 [git_hooks]
-check_user = true                     # also check your own commits
+check_user = true                     # also check your own commits, rebases and stashes
 ```
 
-Every option is described in [`docs/v1/daemon-and-cli.md`](docs/v1/daemon-and-cli.md#6-配置). Agents cannot change these files: edits to `~/.tcas` and `.tcas.toml` are refused.
+Every global and workspace option, environment variable (`TCAS_HOME`, `TCAS_DISABLE`, `TCAS_ALLOW`, `TCAS_SESSION`), and copy-paste template is documented in [`docs/guide/cli-and-config.md`](docs/guide/cli-and-config.md). Agents cannot change these files: edits to `~/.tcas` and `.tcas.toml` are refused.
 
 To run a single session without TCAS, start it with `TCAS_DISABLE=1`.
 
@@ -160,8 +170,8 @@ To run a single session without TCAS, start it with `TCAS_DISABLE=1`.
 TCAS guards against agents getting in each other's way by accident; it is not a sandbox.
 
 - Shell commands can still write files someone else holds. Such writes are found afterwards and reported, not prevented.
-- Git-ignored files (`.env.local`, build output) are not protected.
-- Your own edits are not restricted, only your commits are checked.
+- Git-ignored files (`.env.local`, build output) and `unmanaged` patterns are not protected.
+- Your own edits are not restricted, only your commits, rebases and stashes are checked (when `git_hooks.check_user = true`).
 - A session that deliberately strips both its environment and its process ancestry is treated as the user.
 - Directories outside every workspace are not managed; sessions are told once when they edit a checkout there.
 
@@ -169,7 +179,19 @@ See [`docs/v1/leases.md`](docs/v1/leases.md), section 9, for the complete list.
 
 ## Documentation
 
-| | |
+### User Guide (Chinese)
+
+| Document | Contents |
+|---|---|
+| [docs/guide/README.md](docs/guide/README.md) | User guide overview and reading paths |
+| [docs/guide/getting-started.md](docs/guide/getting-started.md) | Building from source, Claude Code & AGY plugin setup, opening your first workspace, multi-agent walkthrough |
+| [docs/guide/concepts-and-workflow.md](docs/guide/concepts-and-workflow.md) | `auto` vs `strict` mode, file/directory leases, `acquire`/`wait`/`release`/`grant`/`transfer`, briefs, `exempt`/`unmanaged`, `tcas commit` |
+| [docs/guide/cli-and-config.md](docs/guide/cli-and-config.md) | Full CLI reference, `--json` & exit codes (`0/1/3/4/5/6`), `config.toml` & `.tcas.toml` reference, templates, environment variables |
+| [docs/guide/integrations-and-troubleshooting.md](docs/guide/integrations-and-troubleshooting.md) | Claude Code & AGY hook mechanics, Codex status, ATC integration, Bash guard & git hooks, `tcas doctor`, troubleshooting checklist |
+
+### Design & Specification (Chinese)
+
+| Document | Contents |
 |---|---|
 | [docs/v1/README.md](docs/v1/README.md) | Overview, scope and the design choices behind them |
 | [docs/v1/leases.md](docs/v1/leases.md) | The lease model: paths, acquiring, releasing, waiting, invariants |
@@ -178,8 +200,6 @@ See [`docs/v1/leases.md`](docs/v1/leases.md), section 9, for the complete list.
 | [docs/v1/walkthrough.md](docs/v1/walkthrough.md) | Three sessions and the user working in parallel, step by step |
 | [docs/v1/plan.md](docs/v1/plan.md) | Milestones, acceptance cases, risks |
 | [tests/probe/RESULTS.md](tests/probe/RESULTS.md) | Measured Claude Code and AGY hook behavior |
-
-The documentation is in Chinese.
 
 ## Development
 
