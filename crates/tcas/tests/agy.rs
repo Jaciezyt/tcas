@@ -26,12 +26,17 @@ struct AgyS<'a> {
     cwd: PathBuf,
     plugin_cwd: PathBuf,
     proc: Child,
+    runner: HarnessRunner,
+    owns_runner: bool,
     calls: std::cell::Cell<u32>,
     last_user_input: std::cell::RefCell<String>,
 }
 
 impl Drop for AgyS<'_> {
     fn drop(&mut self) {
+        if self.owns_runner {
+            self.runner.close_stdin();
+        }
         let _ = self.proc.kill();
         let _ = self.proc.wait();
     }
@@ -91,7 +96,7 @@ impl AgyCmd {
 
 impl<'a> AgyS<'a> {
     fn at(t: &'a T, id: &str, cwd: &Path) -> AgyS<'a> {
-        let proc = Command::new("sleep").arg("600").stdin(Stdio::null()).spawn().unwrap();
+        let (proc, runner) = spawn_harness_proc(&t.root);
         let plugin_cwd = t.root.join("agy-plugin-cwd");
         std::fs::create_dir_all(&plugin_cwd).unwrap();
         AgyS {
@@ -100,14 +105,15 @@ impl<'a> AgyS<'a> {
             cwd: cwd.to_path_buf(),
             plugin_cwd,
             proc,
+            runner,
+            owns_runner: true,
             calls: 0.into(),
             last_user_input: std::cell::RefCell::new("User task".into()),
         }
     }
 
     fn subagent_of(parent: &AgyS<'a>, sub_id: &str) -> AgyS<'a> {
-        // Shares parent's PID via TCAS_HOOK_PID (we spawn a dummy sleep only for Drop,
-        // and pass parent.proc.id() in hook_with_pid).
+        // Shares parent's runner (and therefore parent.proc as ancestor for CLI commands).
         let proc = Command::new("sleep").arg("600").stdin(Stdio::null()).spawn().unwrap();
         AgyS {
             t: parent.t,
@@ -115,6 +121,8 @@ impl<'a> AgyS<'a> {
             cwd: parent.cwd.clone(),
             plugin_cwd: parent.plugin_cwd.clone(),
             proc,
+            runner: parent.runner.clone(),
+            owns_runner: false,
             calls: 0.into(),
             last_user_input: std::cell::RefCell::new(String::new()),
         }
@@ -239,24 +247,29 @@ impl<'a> AgyS<'a> {
         }))
     }
 
-    fn sh_cmd(&self, command: &str) -> Command {
-        let mut c = Command::new("sh");
-        c.args(["-c", command])
-            .current_dir(&self.cwd)
-            .env("TCAS_HOME", &self.t.home)
-            .env("ANTIGRAVITY_CONVERSATION_ID", &self.id)
-            .env("ANTIGRAVITY_AGENT", "1")
-            .env("PATH", path_with_tcas())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.com")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.com")
-            .env_remove("TCAS_SESSION")
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env_remove("TCAS_ALLOW")
-            .stdin(Stdio::null());
-        c
+    fn spawn_sh(&self, command: &str) -> BgChild {
+        let home_s = self.t.home.to_string_lossy().into_owned();
+        let path_s = path_with_tcas();
+        let env_set = [
+            ("TCAS_HOME", home_s.as_str()),
+            ("ANTIGRAVITY_CONVERSATION_ID", self.id.as_str()),
+            ("ANTIGRAVITY_AGENT", "1"),
+            ("PATH", path_s.as_str()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_AUTHOR_NAME", "t"),
+            ("GIT_AUTHOR_EMAIL", "t@example.com"),
+            ("GIT_COMMITTER_NAME", "t"),
+            ("GIT_COMMITTER_EMAIL", "t@example.com"),
+        ];
+        let env_unset = ["TCAS_SESSION", "CLAUDE_CODE_SESSION_ID", "TCAS_ALLOW"];
+        self.runner.spawn_job(&JobSpec {
+            cwd: &self.cwd,
+            prog: "sh",
+            args: &["-c", command],
+            env_set: &env_set,
+            env_unset: &env_unset,
+            stdin_bytes: b"",
+        })
     }
 
     fn cmd_call(&self, command: &str) -> AgyCmd {
@@ -270,12 +283,7 @@ impl<'a> AgyS<'a> {
         if pre.denied() {
             return AgyCmd { pre, run: None, post_inv: None };
         }
-        let o = self.sh_cmd(command).output().unwrap();
-        let run = Run {
-            code: o.status.code().unwrap_or(-1),
-            out: String::from_utf8_lossy(&o.stdout).into_owned(),
-            err: String::from_utf8_lossy(&o.stderr).into_owned(),
-        };
+        let run = self.spawn_sh(command).finish_with_timeout(std::time::Duration::from_secs(30));
         let post = self.hook(json!({ "hookEventName": "PostToolUse", "toolCall": tc, "error": "" }));
         assert!(post.is_empty_obj());
         let post_inv = self.post_invocation();
@@ -297,24 +305,39 @@ impl<'a> AgyS<'a> {
     /// Runs `tcas` as an AGY `run_command` child process (using `ANTIGRAVITY_CONVERSATION_ID`,
     /// NOT `TCAS_SESSION`).
     fn tcas(&self, args: &[&str]) -> Run {
-        let mut c = self.t.cmd(None, args);
-        c.current_dir(&self.cwd)
-            .env("ANTIGRAVITY_CONVERSATION_ID", &self.id)
-            .env("ANTIGRAVITY_AGENT", "1");
-        let o = c.stdin(Stdio::null()).output().unwrap();
-        Run {
-            code: o.status.code().unwrap_or(-1),
-            out: String::from_utf8_lossy(&o.stdout).into_owned(),
-            err: String::from_utf8_lossy(&o.stderr).into_owned(),
-        }
+        let home_s = self.t.home.to_string_lossy().into_owned();
+        let env_set = [
+            ("TCAS_HOME", home_s.as_str()),
+            ("ANTIGRAVITY_CONVERSATION_ID", self.id.as_str()),
+            ("ANTIGRAVITY_AGENT", "1"),
+        ];
+        let env_unset = ["TCAS_SESSION", "CLAUDE_CODE_SESSION_ID"];
+        self.runner.run_job(&JobSpec {
+            cwd: &self.cwd,
+            prog: TCAS,
+            args,
+            env_set: &env_set,
+            env_unset: &env_unset,
+            stdin_bytes: b"",
+        })
     }
 
-    fn spawn_tcas(&self, args: &[&str]) -> Child {
-        let mut c = self.t.cmd(None, args);
-        c.current_dir(&self.cwd)
-            .env("ANTIGRAVITY_CONVERSATION_ID", &self.id)
-            .env("ANTIGRAVITY_AGENT", "1");
-        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    fn spawn_tcas(&self, args: &[&str]) -> BgChild {
+        let home_s = self.t.home.to_string_lossy().into_owned();
+        let env_set = [
+            ("TCAS_HOME", home_s.as_str()),
+            ("ANTIGRAVITY_CONVERSATION_ID", self.id.as_str()),
+            ("ANTIGRAVITY_AGENT", "1"),
+        ];
+        let env_unset = ["TCAS_SESSION", "CLAUDE_CODE_SESSION_ID"];
+        self.runner.spawn_job(&JobSpec {
+            cwd: &self.cwd,
+            prog: TCAS,
+            args,
+            env_set: &env_set,
+            env_unset: &env_unset,
+            stdin_bytes: b"",
+        })
     }
 }
 
@@ -501,7 +524,7 @@ fn claude_and_agy_bash_reconcile_guard_commit_bg_and_branch_cases_9_to_15() {
         "args": { "CommandLine": bg_cmd, "WaitMsBeforeAsync": 500, "toolSummary": "bg write" }
     });
     assert!(agy.hook(json!({ "hookEventName": "PreToolUse", "toolCall": bg_tc })).passthrough());
-    let mut bg_child = agy.sh_cmd(bg_cmd).spawn().unwrap();
+    let mut bg_child = agy.spawn_sh(bg_cmd);
     // Turn ends while command is still sleeping (`fullyIdle: false`)!
     agy.stop(false);
     assert!(!app.join("bg.txt").exists());

@@ -21,7 +21,19 @@ struct Made {
 }
 
 fn git(dir: &Path, args: &[&str]) -> (bool, String, String) {
-    match Command::new("git").arg("-C").arg(dir).args(args).stdin(Stdio::null()).output() {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(dir).args(args).stdin(Stdio::null());
+    for v in tcasd::git::LOCAL_VARS {
+        c.env_remove(v);
+    }
+    c.env_remove("GIT_CONFIG_GLOBAL");
+    for (k, _) in std::env::vars_os() {
+        let s = k.to_string_lossy();
+        if s.starts_with("GIT_CONFIG_KEY_") || s.starts_with("GIT_CONFIG_VALUE_") {
+            c.env_remove(&k);
+        }
+    }
+    match c.output() {
         Ok(o) => (
             o.status.success(),
             String::from_utf8_lossy(&o.stdout).into_owned(),

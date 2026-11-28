@@ -28,7 +28,8 @@
           {
             "type": "command",
             "command": "exec ./bin/tcas hook agy",
-            "timeout": 8
+            "timeout": 8,
+            "onFailure": "block"
           }
         ]
       },
@@ -38,7 +39,8 @@
           {
             "type": "command",
             "command": "exec ./bin/tcas hook agy",
-            "timeout": 10
+            "timeout": 10,
+            "onFailure": "block"
           }
         ]
       }

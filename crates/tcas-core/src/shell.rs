@@ -49,6 +49,12 @@ pub struct Simple {
     pub redirects: Vec<Word>,
     /// Wrappers stripped, outermost first, e.g. `["env", "sudo"]`, `["bash -c"]`, `["xargs"]`.
     pub wrapped_by: Vec<String>,
+    /// Standard input comes from a pipe or an input redirection (`<`, `<<`, `<<-`, `<<<`, `<&`).
+    pub stdin_fed: bool,
+    /// Environment variable names unset for this command (`env -u`, `unset`, `export -n`, `arch -d`).
+    pub unset_env: Vec<String>,
+    /// Environment was cleared (`env -i`, `env -`, `arch -c`).
+    pub cleared_env: bool,
 }
 
 /// Result of [`parse`].
@@ -80,6 +86,7 @@ pub fn parse(command: &str, cwd: &str, home: Option<&str>) -> Parsed {
         known: true,
         stack: Vec::new(),
         exports: Vec::new(),
+        unsets: Vec::new(),
     };
     let mut pos = 0;
     run.list(&lexed.toks, &mut pos, &mut ctx, Term::Top, 0);
@@ -179,6 +186,7 @@ enum Tok {
     Word(RawWord),
     Op(Op),
     Redir(String),
+    Sub(Vec<String>),
 }
 
 struct Lexed {
@@ -193,7 +201,7 @@ fn tokenize(src: &str, home: Option<&str>) -> Lexed {
     let mut i = 0;
     let mut toks = Vec::new();
     let mut subst = false;
-    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    let mut heredocs: Vec<(String, bool, bool)> = Vec::new();
     let mut expect_heredoc: Option<bool> = None;
     while i < n {
         let ch = c[i];
@@ -201,11 +209,17 @@ fn tokenize(src: &str, home: Option<&str>) -> Lexed {
         match ch {
             ' ' | '\t' | '\r' => i += 1,
             '\n' => {
-                toks.push(Tok::Op(Op::Nl));
-                i += 1;
-                for (delim, strip) in heredocs.drain(..) {
-                    i = skip_heredoc(&c, i, &delim, strip);
+                let mut body_i = i + 1;
+                let mut h_subs = Vec::new();
+                for (delim, strip, quoted) in heredocs.drain(..) {
+                    body_i = skip_heredoc(&c, body_i, &delim, strip, quoted, &mut h_subs);
                 }
+                if !h_subs.is_empty() {
+                    subst = true;
+                    toks.push(Tok::Sub(h_subs));
+                }
+                toks.push(Tok::Op(Op::Nl));
+                i = body_i;
             }
             '#' => {
                 while i < n && c[i] != '\n' {
@@ -321,7 +335,7 @@ fn tokenize(src: &str, home: Option<&str>) -> Lexed {
                     continue;
                 }
                 if let Some(strip) = expect_heredoc.take() {
-                    heredocs.push((w.lit.clone(), strip));
+                    heredocs.push((w.lit.clone(), strip, w.quoted));
                 }
                 toks.push(Tok::Word(w));
             }
@@ -331,9 +345,20 @@ fn tokenize(src: &str, home: Option<&str>) -> Lexed {
 }
 
 /// Consume heredoc body lines from `i` up to and including the delimiter line.
-fn skip_heredoc(c: &[char], mut i: usize, delim: &str, strip: bool) -> usize {
+/// When `!quoted`, scans the body for `$(...)`, `$((...))`, `${...}`, and backticks.
+fn skip_heredoc(
+    c: &[char],
+    mut i: usize,
+    delim: &str,
+    strip: bool,
+    quoted: bool,
+    subs: &mut Vec<String>,
+) -> usize {
     let n = c.len();
+    let body_start = i;
+    let mut body_end = n;
     while i < n {
+        let line_start = i;
         let mut e = i;
         while e < n && c[e] != '\n' {
             e += 1;
@@ -347,8 +372,13 @@ fn skip_heredoc(c: &[char], mut i: usize, delim: &str, strip: bool) -> usize {
         };
         i = (e + 1).min(n);
         if line == delim {
+            body_end = line_start;
             break;
         }
+    }
+    if !quoted && body_start < body_end {
+        let mut dummy = false;
+        scan_substs_in(c, body_start, body_end, subs, &mut dummy, false);
     }
     i
 }
@@ -361,6 +391,18 @@ fn skip_paren(c: &[char], open: usize) -> usize {
     while j < n {
         match c[j] {
             '\\' => j += 1,
+            '$' if c.get(j + 1) == Some(&'\'') => {
+                j += 2;
+                while j < n && c[j] != '\'' {
+                    if c[j] == '\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+            }
+            '$' if c.get(j + 1) == Some(&'{') => {
+                j = skip_brace_param(c, j + 1);
+            }
             '\'' => {
                 j += 1;
                 while j < n && c[j] != '\'' {
@@ -372,7 +414,22 @@ fn skip_paren(c: &[char], open: usize) -> usize {
                 while j < n && c[j] != '"' {
                     if c[j] == '\\' {
                         j += 1;
+                    } else if c[j] == '$' && c.get(j + 1) == Some(&'(') {
+                        j = skip_paren(c, j + 1);
+                    } else if c[j] == '$' && c.get(j + 1) == Some(&'{') {
+                        j = skip_brace_param(c, j + 1);
                     }
+                    j += 1;
+                }
+            }
+            '#' if j == open + 1
+                || (j > open
+                    && matches!(
+                        c[j - 1],
+                        ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '(' | ')'
+                    )) =>
+            {
+                while j + 1 < n && c[j + 1] != '\n' {
                     j += 1;
                 }
             }
@@ -388,6 +445,165 @@ fn skip_paren(c: &[char], open: usize) -> usize {
         j += 1;
     }
     n
+}
+
+/// Index of the `}` matching the `{` of `${` at `open`, or `c.len()` when unterminated.
+fn skip_brace_param(c: &[char], open: usize) -> usize {
+    let n = c.len();
+    let mut depth = 0usize;
+    let mut j = open;
+    while j < n {
+        match c[j] {
+            '\\' => j += 1,
+            '$' if c.get(j + 1) == Some(&'\'') => {
+                j += 2;
+                while j < n && c[j] != '\'' {
+                    if c[j] == '\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+            }
+            '$' if c.get(j + 1) == Some(&'(') => {
+                j = skip_paren(c, j + 1);
+            }
+            '\'' => {
+                j += 1;
+                while j < n && c[j] != '\'' {
+                    j += 1;
+                }
+            }
+            '"' => {
+                j += 1;
+                while j < n && c[j] != '"' {
+                    if c[j] == '\\' {
+                        j += 1;
+                    } else if c[j] == '$' && c.get(j + 1) == Some(&'(') {
+                        j = skip_paren(c, j + 1);
+                    } else if c[j] == '$' && c.get(j + 1) == Some(&'{') {
+                        j = skip_brace_param(c, j + 1);
+                    }
+                    j += 1;
+                }
+            }
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return j;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    n
+}
+
+/// True when `$` at `dollar_pos` followed by `((` is an arithmetic expansion
+/// `$((...))` rather than a command substitution starting with a subshell
+/// `$( (...) ; ... )`.
+fn is_arith_expansion(c: &[char], dollar_pos: usize, outer_close: usize) -> bool {
+    c.get(dollar_pos + 2) == Some(&'(')
+        && outer_close > dollar_pos + 2
+        && skip_paren(c, dollar_pos + 2).saturating_add(1) == outer_close
+}
+
+/// Scans `c[from..to]` for command/process substitutions (`$(...)`, `` `...` ``,
+/// `<(...)`, `>(...)`, and nested `$((...))` / `${...}`).
+fn scan_substs_in(
+    c: &[char],
+    from: usize,
+    to: usize,
+    subs: &mut Vec<String>,
+    subst: &mut bool,
+    respect_quotes: bool,
+) {
+    let end = to.min(c.len());
+    let mut k = from;
+    while k < end {
+        match c[k] {
+            '\\' => {
+                k += 2;
+            }
+            '$' if respect_quotes && c.get(k + 1) == Some(&'\'') => {
+                k += 2;
+                while k < end && c[k] != '\'' {
+                    if c[k] == '\\' {
+                        k += 1;
+                    }
+                    k += 1;
+                }
+                k += 1;
+            }
+            '\'' if respect_quotes => {
+                k += 1;
+                while k < end && c[k] != '\'' {
+                    k += 1;
+                }
+                k += 1;
+            }
+            '"' if respect_quotes => {
+                k += 1;
+                while k < end && c[k] != '"' {
+                    match c[k] {
+                        '\\' => k += 2,
+                        '`' => {
+                            let mut wb = WordBuf::default();
+                            backtick(c, &mut k, &mut wb, subst);
+                            subs.extend(wb.subs);
+                        }
+                        '$' if c.get(k + 1) == Some(&'(') => {
+                            let raw_close = skip_paren(c, k + 1);
+                            let close = raw_close.min(end);
+                            if is_arith_expansion(c, k, raw_close) {
+                                scan_substs_in(c, k + 3, close.saturating_sub(1), subs, subst, true);
+                            } else {
+                                subs.push(slice(c, k + 2, close));
+                                *subst = true;
+                            }
+                            k = (close + 1).min(end);
+                        }
+                        '$' if c.get(k + 1) == Some(&'{') => {
+                            let close = skip_brace_param(c, k + 1).min(end);
+                            scan_substs_in(c, k + 2, close, subs, subst, true);
+                            k = (close + 1).min(end);
+                        }
+                        _ => k += 1,
+                    }
+                }
+                k += 1;
+            }
+            '`' => {
+                let mut wb = WordBuf::default();
+                backtick(c, &mut k, &mut wb, subst);
+                subs.extend(wb.subs);
+            }
+            '$' if c.get(k + 1) == Some(&'(') => {
+                let raw_close = skip_paren(c, k + 1);
+                let close = raw_close.min(end);
+                if is_arith_expansion(c, k, raw_close) {
+                    scan_substs_in(c, k + 3, close.saturating_sub(1), subs, subst, true);
+                } else {
+                    subs.push(slice(c, k + 2, close));
+                    *subst = true;
+                }
+                k = (close + 1).min(end);
+            }
+            '$' if c.get(k + 1) == Some(&'{') => {
+                let close = skip_brace_param(c, k + 1).min(end);
+                scan_substs_in(c, k + 2, close, subs, subst, true);
+                k = (close + 1).min(end);
+            }
+            '<' | '>' if respect_quotes && c.get(k + 1) == Some(&'(') => {
+                let close = skip_paren(c, k + 1).min(end);
+                subs.push(slice(c, k + 2, close));
+                *subst = true;
+                k = (close + 1).min(end);
+            }
+            _ => k += 1,
+        }
+    }
 }
 
 fn slice(c: &[char], a: usize, b: usize) -> String {
@@ -433,6 +649,7 @@ fn scan_word(c: &[char], i: &mut usize, home: Option<&str>, subst: &mut bool) ->
                 if assign_prefix_len(&c[start..*i]).is_some_and(|k| k + 1 == *i - start) {
                     // `A=(1 2 3)`: an array assignment is one word.
                     let close = skip_paren(c, *i);
+                    scan_substs_in(c, *i + 1, close, &mut b.subs, subst, true);
                     b.dynamic = true;
                     *i = (close + 1).min(n);
                 } else {
@@ -613,7 +830,9 @@ fn dollar(c: &[char], i: &mut usize, b: &mut WordBuf, subst: &mut bool, in_dq: b
     match c.get(*i + 1).copied() {
         Some('(') => {
             let close = skip_paren(c, *i + 1);
-            if c.get(*i + 2) != Some(&'(') {
+            if is_arith_expansion(c, *i, close) {
+                scan_substs_in(c, *i + 3, close.saturating_sub(1), &mut b.subs, subst, true);
+            } else {
                 b.subs.push(slice(c, *i + 2, close));
                 *subst = true;
             }
@@ -621,23 +840,10 @@ fn dollar(c: &[char], i: &mut usize, b: &mut WordBuf, subst: &mut bool, in_dq: b
             *i = (close + 1).min(n);
         }
         Some('{') => {
-            let mut depth = 0usize;
-            let mut j = *i + 1;
-            while j < n {
-                match c[j] {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
+            let close = skip_brace_param(c, *i + 1);
+            scan_substs_in(c, *i + 2, close, &mut b.subs, subst, true);
             b.dynamic = true;
-            *i = (j + 1).min(n);
+            *i = (close + 1).min(n);
         }
         Some('\'') if !in_dq => {
             *i += 2;
@@ -725,6 +931,7 @@ struct Ctx {
     known: bool,
     stack: Vec<(String, bool)>,
     exports: Vec<(String, Word)>,
+    unsets: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -896,6 +1103,83 @@ fn option_value(opts: &[RawWord], short_arg: &str, short: char, long: &str) -> O
     found
 }
 
+/// Extracts `-i`/`--ignore-environment` and `-u`/`--unset` effects from `env` options.
+fn scan_env_opts(
+    opts: &[RawWord],
+    short_arg: &str,
+    env: &mut Vec<(String, Word)>,
+    unset_env: &mut Vec<String>,
+    cleared_env: &mut bool,
+) {
+    let mut k = 0;
+    while k < opts.len() {
+        let Some(s) = opts[k].word.lit() else {
+            k += 1;
+            continue;
+        };
+        if s == "-" || s == "--ignore-environment" {
+            *cleared_env = true;
+            env.clear();
+        } else if let Some(l) = s.strip_prefix("--") {
+            if l == "unset" {
+                if let Some(v) = opts.get(k + 1) {
+                    let name = v.word.text().to_string();
+                    env.retain(|(n, _)| *n != name);
+                    if !unset_env.contains(&name) {
+                        unset_env.push(name);
+                    }
+                }
+                k += 1;
+            } else if let Some(name) = l.strip_prefix("unset=") {
+                env.retain(|(n, _)| n != name);
+                if !unset_env.iter().any(|x| x == name) {
+                    unset_env.push(name.to_string());
+                }
+            } else if !l.contains('=')
+                && matches!(
+                    l,
+                    "chdir"
+                        | "split-string"
+                        | "argv0"
+                        | "block-signal"
+                        | "default-signal"
+                        | "ignore-signal"
+                )
+            {
+                k += 1;
+            }
+        } else if s.len() > 1 && s.starts_with('-') {
+            for (n, ch) in s[1..].char_indices() {
+                if ch == 'i' || ch == '-' {
+                    *cleared_env = true;
+                    env.clear();
+                } else if ch == 'u' {
+                    let rest = &s[1 + n + ch.len_utf8()..];
+                    let name = if rest.is_empty() {
+                        k += 1;
+                        opts.get(k).map(|v| v.word.text().to_string())
+                    } else {
+                        Some(rest.to_string())
+                    };
+                    if let Some(name) = name {
+                        env.retain(|(x, _)| *x != name);
+                        if !unset_env.contains(&name) {
+                            unset_env.push(name);
+                        }
+                    }
+                    break;
+                } else if short_arg.contains(ch) {
+                    if 1 + n + ch.len_utf8() == s.len() {
+                        k += 1;
+                    }
+                    break;
+                }
+            }
+        }
+        k += 1;
+    }
+}
+
 /// The text inside a word written as one double-quoted string, with the
 /// backslash escapes of double quotes removed: what the word stands for
 /// before its `$…` are expanded. `None` for any other form.
@@ -921,6 +1205,7 @@ fn double_quoted_text(raw: &str) -> Option<String> {
 }
 
 impl Run<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn simple(
         &self,
         ctx: &Ctx,
@@ -928,9 +1213,28 @@ impl Run<'_> {
         env: &[(String, Word)],
         redirects: Vec<Word>,
         wrapped_by: Vec<String>,
+        stdin_fed: bool,
+        unset_env: Vec<String>,
+        cleared_env: bool,
     ) -> Simple {
-        let mut e = ctx.exports.clone();
+        let mut e = if cleared_env {
+            Vec::new()
+        } else {
+            ctx.exports.clone()
+        };
+        let mut u = if cleared_env {
+            Vec::new()
+        } else {
+            ctx.unsets.clone()
+        };
+        for name in unset_env {
+            e.retain(|(n, _)| *n != name);
+            if !u.contains(&name) {
+                u.push(name);
+            }
+        }
         for (k, v) in env {
+            u.retain(|n| n != k);
             set_env(&mut e, k.clone(), v.clone());
         }
         Simple {
@@ -940,6 +1244,9 @@ impl Run<'_> {
             words,
             redirects,
             wrapped_by,
+            stdin_fed,
+            unset_env: u,
+            cleared_env,
         }
     }
 
@@ -951,6 +1258,9 @@ impl Run<'_> {
                 &[],
                 vec![],
                 vec![],
+                false,
+                vec![],
+                false,
             );
             self.out.push(s);
             return;
@@ -1023,7 +1333,7 @@ impl Run<'_> {
                     Word::Lit(s) if !w.quoted => Some(s.clone()),
                     _ => None,
                 },
-                Tok::Redir(_) => None,
+                Tok::Redir(_) | Tok::Sub(_) => None,
             };
             if let Some(k) = kw {
                 match k.as_str() {
@@ -1098,6 +1408,7 @@ impl Run<'_> {
             let mut words: Vec<RawWord> = Vec::new();
             let mut redirs: Vec<Word> = Vec::new();
             let mut subs: Vec<String> = Vec::new();
+            let mut has_stdin_redir = false;
             while let Some(t) = toks.get(*pos) {
                 match t {
                     Tok::Word(w) => {
@@ -1105,7 +1416,14 @@ impl Run<'_> {
                         words.push(w.clone());
                         *pos += 1;
                     }
+                    Tok::Sub(s) => {
+                        subs.extend(s.iter().cloned());
+                        *pos += 1;
+                    }
                     Tok::Redir(op) => {
+                        if op.starts_with('<') {
+                            has_stdin_redir = true;
+                        }
                         *pos += 1;
                         if let Some(Tok::Word(w)) = toks.get(*pos) {
                             *pos += 1;
@@ -1123,28 +1441,33 @@ impl Run<'_> {
                 }
             }
             self.emit_subs(&subs, ctx, depth);
+            let stdin_fed = prev_pipe || has_stdin_redir;
             let iso = prev_pipe || matches!(toks.get(*pos), Some(Tok::Op(Op::Pipe | Op::Amp)));
             prev_pipe = false;
             if iso {
                 let mut c2 = ctx.clone();
-                self.interpret(words, redirs, Vec::new(), &mut c2, depth);
+                self.interpret(words, redirs, Vec::new(), stdin_fed, Vec::new(), false, &mut c2, depth);
             } else {
-                self.interpret(words, redirs, Vec::new(), ctx, depth);
+                self.interpret(words, redirs, Vec::new(), stdin_fed, Vec::new(), false, ctx, depth);
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn interpret(
         &mut self,
         mut words: Vec<RawWord>,
         redirs: Vec<Word>,
         mut env: Vec<(String, Word)>,
+        stdin_fed: bool,
+        mut unset_env: Vec<String>,
+        mut cleared_env: bool,
         ctx: &mut Ctx,
         depth: usize,
     ) {
         if depth >= MAX_DEPTH {
             let ws = words.iter().map(|w| w.word.clone()).collect();
-            let s = self.simple(ctx, ws, &env, redirs, Vec::new());
+            let s = self.simple(ctx, ws, &env, redirs, Vec::new(), stdin_fed, unset_env, cleared_env);
             self.out.push(s);
             return;
         }
@@ -1156,12 +1479,104 @@ impl Run<'_> {
         while let Some(w) = words.get(i) {
             if let Some(n) = w.assign {
                 let (k, v) = assign_of(w, n);
+                unset_env.retain(|u| u != &k);
                 set_env(&mut env, k, v);
                 i += 1;
                 continue;
             }
             let Some(head) = w.word.lit() else { break };
             let base = basename(head);
+            if base == "xcrun" {
+                let mut k = i + 1;
+                let mut query = false;
+                while let Some(opt) = words.get(k) {
+                    let Some(s) = opt.word.lit() else { break };
+                    if s == "--" {
+                        k += 1;
+                        break;
+                    }
+                    if !s.starts_with('-') {
+                        break;
+                    }
+                    if matches!(
+                        s,
+                        "-f" | "--find"
+                            | "--show-sdk-path"
+                            | "--show-sdk-version"
+                            | "--show-sdk-build-version"
+                            | "--show-sdk-platform-path"
+                            | "--show-sdk-platform-version"
+                    ) {
+                        query = true;
+                        break;
+                    }
+                    if matches!(s, "-sdk" | "--sdk" | "-toolchain" | "--toolchain") {
+                        k += 2;
+                    } else {
+                        k += 1;
+                    }
+                }
+                if query || k >= words.len() {
+                    break;
+                }
+                wrapped.push("xcrun".to_string());
+                i = k;
+                continue;
+            }
+            if base == "arch" {
+                if i + 1 >= words.len() {
+                    break;
+                }
+                let mut k = i + 1;
+                while let Some(opt) = words.get(k) {
+                    let Some(s) = opt.word.lit() else { break };
+                    if s == "--" {
+                        k += 1;
+                        break;
+                    }
+                    if !s.starts_with('-') || s == "-" {
+                        break;
+                    }
+                    match s {
+                        "-arch" => k += 2,
+                        "-c" => {
+                            cleared_env = true;
+                            env.clear();
+                            k += 1;
+                        }
+                        "-d" => {
+                            if let Some(var) = words.get(k + 1) {
+                                let name = var.word.text().to_string();
+                                env.retain(|(n, _)| *n != name);
+                                if !unset_env.contains(&name) {
+                                    unset_env.push(name);
+                                }
+                            }
+                            k += 2;
+                        }
+                        "-e" => {
+                            if let Some(kv) = words.get(k + 1) {
+                                if let Some(n) = kv.assign {
+                                    let (ek, ev) = assign_of(kv, n);
+                                    unset_env.retain(|u| u != &ek);
+                                    set_env(&mut env, ek, ev);
+                                } else if let Some((ek, ev)) = kv.word.text().split_once('=') {
+                                    unset_env.retain(|u| u != ek);
+                                    set_env(&mut env, ek.to_string(), Word::Lit(ev.to_string()));
+                                }
+                            }
+                            k += 2;
+                        }
+                        _ => k += 1,
+                    }
+                }
+                if k >= words.len() {
+                    break;
+                }
+                wrapped.push("arch".to_string());
+                i = k;
+                continue;
+            }
             let (short_arg, long_arg, extra): (&str, &[&str], usize) = match base {
                 "env" => (
                     "uCSP",
@@ -1193,6 +1608,17 @@ impl Run<'_> {
                 "time" => ("fo", &[], 0),
                 "nice" => ("n", &["adjustment"], 0),
                 "timeout" => ("sk", &["signal", "kill-after"], 1),
+                "caffeinate" => ("tw", &[], 0),
+                "stdbuf" => ("ioe", &["input", "output", "error"], 0),
+                "doas" => {
+                    let non_exec = words.get(i + 1).and_then(|x| x.word.lit()).is_some_and(|s| {
+                        s.starts_with('-') && !s.starts_with("--") && s.contains(['C', 'L'])
+                    });
+                    if non_exec {
+                        break;
+                    }
+                    ("au", &[], 0)
+                }
                 "sudo" => (
                     "ughpCDRrtTU",
                     &[
@@ -1212,8 +1638,17 @@ impl Run<'_> {
                 ),
                 _ => break,
             };
-            let j = skip_options(&words, i + 1, short_arg, long_arg) + extra;
+            let mut j = skip_options(&words, i + 1, short_arg, long_arg) + extra;
+            // `env - cmd`: bare `-` means `--ignore-environment` in `env`.
+            if base == "env" && words.get(j).and_then(|x| x.word.lit()) == Some("-") {
+                cleared_env = true;
+                env.clear();
+                j += 1;
+            }
             let opts = &words[(i + 1).min(words.len())..j.min(words.len())];
+            if base == "env" {
+                scan_env_opts(opts, short_arg, &mut env, &mut unset_env, &mut cleared_env);
+            }
             if let Some(chdir) = match base {
                 "env" => option_value(opts, short_arg, 'C', "chdir"),
                 "sudo" => option_value(opts, short_arg, 'D', "chdir"),
@@ -1228,14 +1663,23 @@ impl Run<'_> {
             {
                 // `env -S "git stash"`: the string is split into the command.
                 let mut c2 = moved.take().unwrap_or_else(|| ctx.clone());
+                if cleared_env {
+                    c2.exports.clear();
+                }
+                for u in &unset_env {
+                    c2.exports.retain(|(n, _)| n != u);
+                    if !c2.unsets.contains(u) {
+                        c2.unsets.push(u.clone());
+                    }
+                }
                 let mut prefix = wrapped.clone();
                 prefix.push("env".to_string());
                 let start = self.out.len();
                 let rest: Vec<RawWord> = words[j.min(words.len())..].to_vec();
                 self.run_words_as_text(std::iter::once(&script).chain(rest.iter()), &env, &mut c2, depth);
-                self.prefix_wrappers(start, &prefix, None);
+                self.prefix_wrappers_env(start, &prefix, None, &unset_env, cleared_env);
                 let plain: Vec<Word> = words.iter().map(|w| w.word.clone()).collect();
-                self.outer_redirects(ctx, plain, &env, redirs, wrapped);
+                self.outer_redirects(ctx, plain, &env, redirs, wrapped, stdin_fed, unset_env, cleared_env);
                 return;
             }
             wrapped.push(base.to_string());
@@ -1248,8 +1692,8 @@ impl Run<'_> {
         let words: Vec<RawWord> = words.split_off(i.min(words.len()));
         let plain: Vec<Word> = words.iter().map(|w| w.word.clone()).collect();
         let Some(head) = words.first().and_then(|w| w.word.lit()).map(basename) else {
-            if !plain.is_empty() || !env.is_empty() || !redirs.is_empty() {
-                let s = self.simple(ctx, plain, &env, redirs, wrapped);
+            if !plain.is_empty() || !env.is_empty() || !redirs.is_empty() || !unset_env.is_empty() || cleared_env {
+                let s = self.simple(ctx, plain, &env, redirs, wrapped, stdin_fed, unset_env, cleared_env);
                 self.out.push(s);
             }
             return;
@@ -1266,31 +1710,49 @@ impl Run<'_> {
             let start = self.out.len();
             let mut c2 = ctx.clone();
             c2.stack.clear();
+            if cleared_env {
+                c2.exports.clear();
+            }
+            for u in &unset_env {
+                c2.exports.retain(|(n, _)| n != u);
+                if !c2.unsets.contains(u) {
+                    c2.unsets.push(u.clone());
+                }
+            }
             self.run_words_as_text(std::iter::once(arg), &env, &mut c2, depth);
-            self.prefix_wrappers(start, &prefix, None);
-            self.outer_redirects(ctx, plain, &env, redirs, wrapped);
+            self.prefix_wrappers_env(start, &prefix, None, &unset_env, cleared_env);
+            self.outer_redirects(ctx, plain, &env, redirs, wrapped, stdin_fed, unset_env, cleared_env);
             return;
         }
         if head == "eval" && words.len() > 1 {
             let mut prefix = wrapped.clone();
             prefix.push("eval".to_string());
             let start = self.out.len();
-            if env.is_empty() {
+            if env.is_empty() && unset_env.is_empty() && !cleared_env {
                 self.run_words_as_text(words[1..].iter(), &env, ctx, depth);
             } else {
                 let mut c2 = ctx.clone();
                 c2.stack.clear();
+                if cleared_env {
+                    c2.exports.clear();
+                }
+                for u in &unset_env {
+                    c2.exports.retain(|(n, _)| n != u);
+                    if !c2.unsets.contains(u) {
+                        c2.unsets.push(u.clone());
+                    }
+                }
                 self.run_words_as_text(words[1..].iter(), &env, &mut c2, depth);
             }
-            self.prefix_wrappers(start, &prefix, None);
-            self.outer_redirects(ctx, plain, &env, redirs, wrapped);
+            self.prefix_wrappers_env(start, &prefix, None, &unset_env, cleared_env);
+            self.outer_redirects(ctx, plain, &env, redirs, wrapped, stdin_fed, unset_env, cleared_env);
             return;
         }
         if head == "xargs" {
             let j = skip_options(
                 &words,
                 1,
-                "IndPLsEa",
+                "IndPLsEaJRS",
                 &[
                     "max-args",
                     "max-procs",
@@ -1299,6 +1761,7 @@ impl Run<'_> {
                     "delimiter",
                     "arg-file",
                     "eof",
+                    "process-slot-var",
                 ],
             );
             let mut prefix = wrapped.clone();
@@ -1312,19 +1775,22 @@ impl Run<'_> {
                     &env,
                     Vec::new(),
                     Vec::new(),
+                    false,
+                    unset_env.clone(),
+                    cleared_env,
                 );
                 self.out.push(s);
             } else {
                 let mut c2 = ctx.clone();
-                self.interpret(inner, Vec::new(), env.clone(), &mut c2, depth + 1);
+                self.interpret(inner, Vec::new(), env.clone(), false, unset_env.clone(), cleared_env, &mut c2, depth + 1);
             }
-            self.prefix_wrappers(start, &prefix, Some(Word::Dynamic(FROM_XARGS.to_string())));
-            self.outer_redirects(ctx, plain, &env, redirs, wrapped);
+            self.prefix_wrappers_env(start, &prefix, Some(Word::Dynamic(FROM_XARGS.to_string())), &unset_env, cleared_env);
+            self.outer_redirects(ctx, plain, &env, redirs, wrapped, stdin_fed, unset_env, cleared_env);
             return;
         }
 
         // An ordinary command.
-        let s = self.simple(ctx, plain, &env, redirs, wrapped.clone());
+        let s = self.simple(ctx, plain, &env, redirs, wrapped.clone(), stdin_fed, unset_env.clone(), cleared_env);
         self.out.push(s);
 
         if head == "find" {
@@ -1344,11 +1810,13 @@ impl Run<'_> {
                     if !inner.is_empty() {
                         let start = self.out.len();
                         let mut c2 = ctx.clone();
-                        self.interpret(inner, Vec::new(), env.clone(), &mut c2, depth + 1);
-                        self.prefix_wrappers(
+                        self.interpret(inner, Vec::new(), env.clone(), false, unset_env.clone(), cleared_env, &mut c2, depth + 1);
+                        self.prefix_wrappers_env(
                             start,
                             &prefix,
                             Some(Word::Dynamic(FROM_XARGS.to_string())),
+                            &unset_env,
+                            cleared_env,
                         );
                     }
                     k = e + 1;
@@ -1394,10 +1862,42 @@ impl Run<'_> {
                     }
                 }
                 "export" => {
+                    let unexport = args.iter().any(|w| {
+                        w.word
+                            .lit()
+                            .is_some_and(|s| s.starts_with('-') && !s.starts_with("--") && s.contains('n'))
+                    });
                     for w in args {
                         if let Some(n) = w.assign {
                             let (k, v) = assign_of(w, n);
-                            set_env(&mut ctx.exports, k, v);
+                            if unexport {
+                                ctx.exports.retain(|(x, _)| *x != k);
+                                if !ctx.unsets.contains(&k) {
+                                    ctx.unsets.push(k);
+                                }
+                            } else {
+                                ctx.unsets.retain(|x| x != &k);
+                                set_env(&mut ctx.exports, k, v);
+                            }
+                        } else if unexport
+                            && let Some(lit) = w.word.lit()
+                            && !lit.starts_with('-')
+                        {
+                            ctx.exports.retain(|(x, _)| x != lit);
+                            if !ctx.unsets.iter().any(|x| x == lit) {
+                                ctx.unsets.push(lit.to_string());
+                            }
+                        }
+                    }
+                }
+                "unset" => {
+                    for w in args {
+                        let t = w.word.text();
+                        if !t.starts_with('-') && !t.is_empty() {
+                            ctx.exports.retain(|(x, _)| x != t);
+                            if !ctx.unsets.iter().any(|x| x == t) {
+                                ctx.unsets.push(t.to_string());
+                            }
                         }
                     }
                 }
@@ -1407,6 +1907,7 @@ impl Run<'_> {
     }
 
     /// Redirects of a command that was replaced by the commands it runs.
+    #[allow(clippy::too_many_arguments)]
     fn outer_redirects(
         &mut self,
         ctx: &Ctx,
@@ -1414,22 +1915,40 @@ impl Run<'_> {
         env: &[(String, Word)],
         redirs: Vec<Word>,
         wrapped: Vec<String>,
+        stdin_fed: bool,
+        unset_env: Vec<String>,
+        cleared_env: bool,
     ) {
         if !redirs.is_empty() {
-            let s = self.simple(ctx, words, env, redirs, wrapped);
+            let s = self.simple(ctx, words, env, redirs, wrapped, stdin_fed, unset_env, cleared_env);
             self.out.push(s);
         }
     }
 
-    /// Put `prefix` in front of `wrapped_by`, and optionally append `marker` to the words,
-    /// of every command emitted since `start`.
-    fn prefix_wrappers(&mut self, start: usize, prefix: &[String], marker: Option<Word>) {
+    /// Put `prefix` in front of `wrapped_by`, optionally append `marker` to the words,
+    /// and propagate wrapper env unsets/clears onto every command emitted since `start`.
+    fn prefix_wrappers_env(
+        &mut self,
+        start: usize,
+        prefix: &[String],
+        marker: Option<Word>,
+        unset_env: &[String],
+        cleared_env: bool,
+    ) {
         for s in &mut self.out[start..] {
             let mut w = prefix.to_vec();
             w.append(&mut s.wrapped_by);
             s.wrapped_by = w;
             if let Some(m) = &marker {
                 s.words.push(m.clone());
+            }
+            if cleared_env {
+                s.cleared_env = true;
+            }
+            for u in unset_env {
+                if !s.unset_env.contains(u) {
+                    s.unset_env.push(u.clone());
+                }
             }
         }
     }
@@ -1988,5 +2507,52 @@ mod tests {
         assert_eq!(progs(r#"env -S "git stash""#), vec![v(&["git", "stash"])]);
         assert_eq!(r.commands[0].wrapped_by, v(&["env"]));
         assert_eq!(progs(r#"env --split-string="git add" a.txt"#), vec![v(&["git", "add", "a.txt"])]);
+    }
+
+    #[test]
+    fn nested_substs_in_arith_param_heredoc_and_skip_paren() {
+        // $(( ... )) arithmetic substitutions
+        let r = p("echo $(( $(git stash; echo 1) + `git reset --hard` ))");
+        assert!(r.commands.iter().any(|c| lits(c) == v(&["git", "stash"])));
+        assert!(r.commands.iter().any(|c| lits(c) == v(&["git", "reset", "--hard"])));
+
+        // ${ ... } parameter expansions, including inner quotes and braces
+        let r = p(r#"echo ${X:-"}"}${Y:-$(git stash)}"#);
+        assert!(r.commands.iter().any(|c| lits(c) == v(&["git", "stash"])));
+
+        // Unquoted heredoc scans substitutions, even after an apostrophe
+        let r = p("cat <<EOF\nit's $(git reset --hard)\nEOF");
+        assert!(r.commands.iter().any(|c| lits(c) == v(&["git", "reset", "--hard"])));
+
+        // skip_paren handles $'\'' and `# )` comments inside $(...)
+        let r = p("echo $(echo $'\\'' && git stash)");
+        assert!(r.commands.iter().any(|c| lits(c) == v(&["git", "stash"])));
+        let r = p("echo $(\n  # ) comment with paren\n  git reset --hard\n)");
+        assert!(r.commands.iter().any(|c| lits(c) == v(&["git", "reset", "--hard"])));
+    }
+
+    #[test]
+    fn extra_wrappers_and_bsd_xargs_and_env_unsets() {
+        for cmd in [
+            "caffeinate -i -t 30 git stash",
+            "stdbuf -oL --error=0 git stash",
+            "xcrun --sdk macosx git stash",
+            "arch -arm64 git stash",
+            "doas -u root git stash",
+        ] {
+            let r = p(cmd);
+            assert_eq!(lits(&r.commands[0]), v(&["git", "stash"]), "{cmd}");
+        }
+        let r = p("echo a | xargs -J % -R 1 -S 255 git add %");
+        assert_eq!(lits(&r.commands[1]), v(&["git", "add", "%", FROM_XARGS]));
+
+        let r = p("env -u TCAS_SESSION git status");
+        assert!(r.commands[0].unset_env.contains(&"TCAS_SESSION".to_string()));
+        let r = p("env -i git status");
+        assert!(r.commands[0].cleared_env);
+        let r = p("arch -d CLAUDE_CODE_SESSION_ID git status");
+        assert!(r.commands[0].unset_env.contains(&"CLAUDE_CODE_SESSION_ID".to_string()));
+        let r = p("arch -c git status");
+        assert!(r.commands[0].cleared_env);
     }
 }

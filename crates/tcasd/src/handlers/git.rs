@@ -171,7 +171,7 @@ fn in_checkout(env: &Env, co: &Co) -> R<Vec<LeaseRow>> {
         .into_iter()
         .filter(|l| l.root == co.root)
         .filter(|l| match &l.repo {
-            Some(r) => relpath::key(r, co.ci) == dk,
+            Some(r) => relpath::key(r, co.ci) == dk || (l.is_prefix && relpath::contains(&l.path_key, &dk)),
             None => l.is_prefix && (relpath::contains(&l.path_key, &dk) || relpath::contains(&dk, &l.path_key)),
         })
         .collect())
@@ -211,6 +211,21 @@ fn pre_commit(env: &Env, co: &Co, by: Option<&str>, a: &GitHookArgs) -> R<Value>
         }
     }
     if hit.is_empty() {
+        if let Some(sid) = by {
+            for l in &leases {
+                if l.session == sid
+                    && a.paths.iter().any(|p| {
+                        let k = relpath::key(&relpath::join(&co.dir, p), co.ci);
+                        lease::covers(&l.path_key, l.is_prefix, &k, false)
+                    })
+                {
+                    env.c.execute(
+                        "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3",
+                        params![l.workspace, l.root, l.path_key, env.now],
+                    )?;
+                }
+            }
+        }
         return answer(true, None);
     }
     let mut live: Vec<Row> = Vec::new();
@@ -443,6 +458,20 @@ pub fn prepare(env: &mut Env, req: &Request) -> R<Value> {
         }
         if paths.is_empty() {
             continue;
+        }
+        for l in &mine {
+            if l.workspace == wid
+                && l.root == root
+                && paths.iter().any(|r| {
+                    let k = relpath::key(&relpath::join(&dir, r), ci);
+                    lease::covers(&l.path_key, l.is_prefix, &k, false)
+                })
+            {
+                env.c.execute(
+                    "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3",
+                    params![l.workspace, l.root, l.path_key, env.now],
+                )?;
+            }
         }
         plan.repos.push(CommitRepo {
             display: reconcile::repo_shown(ws, &root, &dir),

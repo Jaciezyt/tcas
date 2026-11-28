@@ -17,6 +17,8 @@ pub struct GitCall {
     pub work_tree: Option<String>,
     /// `-c key=value` pairs in order.
     pub config: Vec<(String, String)>,
+    /// True when `-c` or `--config-env` overrides git hook settings or uses a computed key.
+    pub hook_config_override: bool,
     /// The subcommand.
     pub sub: Word,
     /// Everything after the subcommand.
@@ -69,6 +71,10 @@ pub enum Action {
     ResetHard,
     /// `checkout -- <paths>`, `checkout .`, `restore <paths>` (not `restore --staged` alone).
     RestorePaths(Vec<String>),
+    /// `rm`, `mv`, `checkout-index`, `merge-file` touching specific paths.
+    TouchPaths { sub: String, paths: Vec<String> },
+    /// Attempt to override or mutate git hook configuration (`-c core.hooksPath`, `-c hook.*`, `git config`).
+    HookConfig,
     /// `checkout -f/--force`, `switch -f/--discard-changes`.
     Discard,
     /// `clean` without `-n/--dry-run`.
@@ -219,6 +225,26 @@ const KNOWN: &[&str] = &[
     "survey",
 ];
 
+/// Whether a git configuration key or section controls git hooks.
+pub fn is_hook_config_key(key: &str) -> bool {
+    let kl = key.trim().to_ascii_lowercase();
+    kl == "core.hookspath"
+        || kl == "hook"
+        || kl.starts_with("hook.")
+        || kl == "include"
+        || kl.starts_with("include.")
+        || kl.starts_with("includeif.")
+}
+
+fn is_inline_hook_config_key(key: &str) -> bool {
+    let kl = key.trim().to_ascii_lowercase();
+    kl == "core.hookspath" || kl == "hook" || kl.starts_with("hook.")
+}
+
+fn has_dynamic_syntax(s: &str) -> bool {
+    s.contains(['$', '`', '*', '?', '[', '{'])
+}
+
 /// The `git` invocation in `s`, if its program basename is `git`.
 pub fn git_call(s: &Simple) -> Option<GitCall> {
     let head = s.words.first()?.lit()?;
@@ -231,17 +257,23 @@ pub fn git_call(s: &Simple) -> Option<GitCall> {
         git_dir: None,
         work_tree: None,
         config: Vec::new(),
+        hook_config_override: false,
         sub: Word::Lit(String::new()),
         args: Vec::new(),
         env: s.env.clone(),
     };
     let w = &s.words;
+    let mut dynamic_opt_dir = false;
     let mut i = 1;
     while i < w.len() {
         let Some(t) = w[i].lit() else {
-            // A computed option such as `--git-dir=$G`: the repository is not known.
+            // A computed option such as `--git-dir=$G` or `-c$K`: not statically safe.
             if w[i].text().starts_with('-') {
                 c.dir_known = false;
+                dynamic_opt_dir = true;
+                if w[i].text().starts_with("-c") || w[i].text().starts_with("--config-env") {
+                    c.hook_config_override = true;
+                }
                 i += 1;
                 continue;
             }
@@ -256,12 +288,15 @@ pub fn git_call(s: &Simple) -> Option<GitCall> {
                     Word::Lit(v) => {
                         if !v.is_empty() {
                             c.dir = shell::join_dir(&c.dir, v);
-                            if v.starts_with('/') {
+                            if v.starts_with('/') && !dynamic_opt_dir {
                                 c.dir_known = true;
                             }
                         }
                     }
-                    Word::Dynamic(_) => c.dir_known = false,
+                    Word::Dynamic(_) => {
+                        c.dir_known = false;
+                        dynamic_opt_dir = true;
+                    }
                 }
                 i += 2;
             }
@@ -269,30 +304,75 @@ pub fn git_call(s: &Simple) -> Option<GitCall> {
                 match w.get(i + 1)? {
                     Word::Lit(kv) => {
                         let (k, v) = kv.split_once('=').unwrap_or((kv.as_str(), ""));
+                        if is_inline_hook_config_key(k) {
+                            c.hook_config_override = true;
+                        }
                         c.config.push((k.to_string(), v.to_string()));
                     }
-                    // `-c alias.st=$X st`: what the alias does is computed.
                     Word::Dynamic(raw) => {
-                        if raw.to_ascii_lowercase().starts_with("alias.") {
+                        let key_part = raw.split_once('=').map(|(k, _)| k).unwrap_or(raw.as_str());
+                        let clean_key: String = key_part.chars().filter(|&ch| ch != '"' && ch != '\'').collect();
+                        if has_dynamic_syntax(&clean_key) || is_inline_hook_config_key(&clean_key) {
+                            c.hook_config_override = true;
                             c.dir_known = false;
+                            dynamic_opt_dir = true;
+                        } else if clean_key.to_ascii_lowercase().starts_with("alias.") {
+                            c.dir_known = false;
+                            dynamic_opt_dir = true;
                         }
                     }
                 }
                 i += 2;
             }
-            "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env" => {
+            "--config-env" => {
+                match w.get(i + 1)? {
+                    Word::Lit(kv) => {
+                        let (k, _) = kv.split_once('=').unwrap_or((kv.as_str(), ""));
+                        if is_inline_hook_config_key(k) {
+                            c.hook_config_override = true;
+                        } else if k.to_ascii_lowercase().starts_with("alias.") {
+                            c.dir_known = false;
+                            dynamic_opt_dir = true;
+                        }
+                        c.config.push((k.to_string(), String::new()));
+                    }
+                    Word::Dynamic(_) => {
+                        c.hook_config_override = true;
+                        c.dir_known = false;
+                        dynamic_opt_dir = true;
+                    }
+                }
+                i += 2;
+            }
+            "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" => {
                 let v = w.get(i + 1)?;
+                if v.is_dynamic() {
+                    dynamic_opt_dir = true;
+                }
                 set_path_opt(&mut c, t, v);
                 i += 2;
             }
             _ => {
                 if let Some((k, v)) = t.split_once('=') {
                     set_path_opt(&mut c, k, &Word::Lit(v.to_string()));
-                    if k == "--config-env"
-                        && let Some((name, _)) = v.split_once('=')
-                    {
+                    if k == "--config-env" {
+                        let (name, _) = v.split_once('=').unwrap_or((v, ""));
+                        if is_inline_hook_config_key(name) {
+                            c.hook_config_override = true;
+                        } else if name.to_ascii_lowercase().starts_with("alias.") {
+                            c.dir_known = false;
+                        }
                         c.config.push((name.to_string(), String::new()));
                     }
+                } else if let Some(kv) = t.strip_prefix("-c")
+                    && !kv.is_empty()
+                    && !t.starts_with("--")
+                {
+                    let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                    if is_inline_hook_config_key(k) {
+                        c.hook_config_override = true;
+                    }
+                    c.config.push((k.to_string(), v.to_string()));
                 }
                 i += 1;
             }
@@ -412,29 +492,194 @@ fn texts<'a>(it: impl Iterator<Item = &'a Word>) -> Vec<String> {
     it.map(|w| w.text().to_string()).collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPathspec {
+    /// `:(top)` or `:/`: relative to the checkout root.
+    pub top: bool,
+    /// `:(icase)`: case-insensitive pathspec.
+    pub icase: bool,
+    /// `:(literal)`: wildcards are treated literally by git.
+    pub literal: bool,
+    /// Unescaped git pathspec glob (`src/*`, `*.rs`): `path` holds the static enclosing directory.
+    pub is_dir_glob: bool,
+    /// Exclude (`:!`, `:^`, `:(exclude)`) or attribute (`:(attr:...)`) magic that cannot be statically scoped.
+    pub complex_magic: bool,
+    /// Static path portion after stripping magic prefixes.
+    pub path: String,
+}
+
+/// Parses git pathspec magic prefixes (`:/`, `:(top,icase,literal)...`) and git-level globs.
+pub fn parse_pathspec(raw: &str) -> ParsedPathspec {
+    let mut top = false;
+    let mut icase = false;
+    let mut literal = false;
+    let mut complex_magic = false;
+    let rest = if let Some(after_open) = raw.strip_prefix(":(") {
+        if let Some((magic, body)) = after_open.split_once(')') {
+            for item in magic.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                match item {
+                    "top" => top = true,
+                    "icase" => icase = true,
+                    "literal" => literal = true,
+                    "glob" => {}
+                    "exclude" => complex_magic = true,
+                    _ => complex_magic = true,
+                }
+            }
+            body
+        } else {
+            complex_magic = true;
+            raw
+        }
+    } else if let Some(body) = raw.strip_prefix(":/") {
+        top = true;
+        body
+    } else if raw.starts_with(":!") || raw.starts_with(":^") {
+        complex_magic = true;
+        &raw[2..]
+    } else if raw.starts_with(':') {
+        complex_magic = true;
+        raw
+    } else {
+        raw
+    };
+
+    if !literal && let Some(glob_pos) = rest.find(['*', '?', '[']) {
+        let before = &rest[..glob_pos];
+        let dir_part = match before.rfind('/') {
+            Some(slash) => format!("{}/", &before[..slash]),
+            None => String::new(),
+        };
+        return ParsedPathspec {
+            top,
+            icase,
+            literal,
+            is_dir_glob: true,
+            complex_magic,
+            path: dir_part,
+        };
+    }
+
+    ParsedPathspec {
+        top,
+        icase,
+        literal,
+        is_dir_glob: false,
+        complex_magic,
+        path: rest.to_string(),
+    }
+}
+
 /// A pathspec naming the whole working tree, or all of the current directory:
-/// `.`, `./`, `:/`, `:(top)`, `:/.`, `:(top)./`.
+/// `.`, `./`, `:/`, `:(top)`, `:/.`, `:(top)./`, `:(icase).`, `*`, `*.rs` (at root/cwd).
 fn whole_tree(w: &Word) -> bool {
     let Some(p) = w.lit() else { return false };
-    let rest = p.strip_prefix(":/").or_else(|| p.strip_prefix(":(top)")).unwrap_or(p);
-    !p.is_empty() && matches!(rest, "" | "." | "./")
+    if p.is_empty() {
+        return false;
+    }
+    let ps = parse_pathspec(p);
+    if ps.complex_magic {
+        return false;
+    }
+    matches!(ps.path.as_str(), "" | "." | "./")
+}
+
+fn any_complex_magic<'a>( mut it: impl Iterator<Item = &'a Word>) -> bool {
+    it.any(|w| w.lit().is_some_and(|s| parse_pathspec(s).complex_magic))
+}
+
+/// Whether `c` overrides git hook execution via `-c` or `--config-env`.
+pub fn overrides_git_hooks(c: &GitCall) -> bool {
+    c.hook_config_override
+}
+
+fn classify_config(a: &[Word]) -> Action {
+    // Check subcommand-style git 2.46+ syntax (`list`, `get`, `set`, `unset`, `remove-section`, `rename-section`, `edit`).
+    let s = scan(
+        a,
+        "f",
+        "",
+        &["file", "blob", "type", "default", "comment", "value"],
+    );
+    if s.has(&[
+        "-l",
+        "--list",
+        "--get",
+        "--get-all",
+        "--get-regexp",
+        "--get-urlmatch",
+        "--get-color",
+        "--get-colorbool",
+    ]) {
+        return Action::Allow;
+    }
+    if s.has(&["-e", "--edit"]) {
+        return Action::HookConfig;
+    }
+    if s.has(&["--remove-section", "--rename-section"]) {
+        return match s.pos.first() {
+            Some(Word::Dynamic(_)) | None => Action::HookConfig,
+            Some(Word::Lit(sec)) if is_hook_config_key(sec) => Action::HookConfig,
+            _ => Action::Allow,
+        };
+    }
+    if s.has(&["--unset", "--unset-all", "--replace-all", "--add"]) {
+        return match s.pos.first() {
+            Some(Word::Dynamic(_)) | None => Action::HookConfig,
+            Some(Word::Lit(key)) if is_hook_config_key(key) => Action::HookConfig,
+            _ => Action::Allow,
+        };
+    }
+    match s.pos.first() {
+        None => Action::Allow,
+        Some(Word::Dynamic(_)) => {
+            if s.pos.len() >= 2 {
+                Action::HookConfig
+            } else {
+                Action::Allow
+            }
+        }
+        Some(Word::Lit(first)) => match first.as_str() {
+            "list" | "get" => Action::Allow,
+            "edit" => Action::HookConfig,
+            "set" | "unset" | "remove-section" | "rename-section" => {
+                // Next non-option positional in `s.pos[1..]` is the key/section.
+                match s.pos.get(1) {
+                    Some(Word::Dynamic(_)) | None => Action::HookConfig,
+                    Some(Word::Lit(key)) if is_hook_config_key(key) => Action::HookConfig,
+                    _ => Action::Allow,
+                }
+            }
+            key => {
+                if s.pos.len() >= 2 && is_hook_config_key(key) {
+                    Action::HookConfig
+                } else {
+                    Action::Allow
+                }
+            }
+        },
+    }
 }
 
 /// Classify a git invocation.
 pub fn classify(c: &GitCall) -> Action {
+    if c.hook_config_override {
+        return Action::HookConfig;
+    }
     let sub = match &c.sub {
         Word::Dynamic(_) => return Action::Dynamic,
         Word::Lit(s) => s.as_str(),
     };
     let a = &c.args[..];
     match sub {
+        "config" => classify_config(a),
         "add" | "stage" => {
             let s = scan(a, "", "", &["pathspec-from-file", "chmod"]);
             // `add -p`/`-i` with no paths goes through the whole tree.
             let whole_patch = s.all().next().is_none() && s.has(&["-p", "--patch", "-i", "--interactive"]);
             if s.has(&["-A", "--all", "-u", "--update"]) || s.all().any(whole_tree) || whole_patch {
                 Action::AddAll
-            } else if s.any_dynamic() || s.has(&["--pathspec-from-file"]) {
+            } else if s.any_dynamic() || s.has(&["--pathspec-from-file"]) || any_complex_magic(s.all()) {
                 Action::Dynamic
             } else {
                 Action::AddPaths(texts(s.all()))
@@ -464,7 +709,7 @@ pub fn classify(c: &GitCall) -> Action {
                 Action::CommitNoVerify
             } else if s.has(&["-a", "--all"]) {
                 Action::CommitAll
-            } else if s.any_dynamic() || s.has(&["--pathspec-from-file"]) {
+            } else if s.any_dynamic() || s.has(&["--pathspec-from-file"]) || any_complex_magic(s.all()) {
                 Action::Dynamic
             } else if s.all().next().is_some() && !s.has(&["-i", "--include"]) {
                 Action::CommitPaths(texts(s.all()))
@@ -479,9 +724,8 @@ pub fn classify(c: &GitCall) -> Action {
             None => Action::StashSave,
             Some(Word::Dynamic(_)) => Action::Dynamic,
             Some(Word::Lit(s)) => match s.as_str() {
-                "list" | "show" | "pop" | "apply" | "drop" | "clear" | "create" | "store" => {
-                    Action::Allow
-                }
+                "list" | "show" | "drop" | "clear" | "create" | "store" => Action::Allow,
+                "pop" | "apply" => Action::Rewrite(format!("stash {s}")),
                 "branch" => Action::Switch,
                 _ => Action::StashSave,
             },
@@ -499,7 +743,7 @@ pub fn classify(c: &GitCall) -> Action {
             let staged_only = s.has(&["--staged", "-S"]) && !s.has(&["--worktree", "-W"]);
             if staged_only {
                 Action::Allow
-            } else if s.any_dynamic() || s.has(&["--pathspec-from-file"]) {
+            } else if s.any_dynamic() || s.has(&["--pathspec-from-file"]) || any_complex_magic(s.all()) {
                 Action::Dynamic
             } else if s.all().next().is_none() && s.has(&["-p", "--patch"]) {
                 // `restore -p` with no paths goes through the whole tree.
@@ -508,6 +752,116 @@ pub fn classify(c: &GitCall) -> Action {
                 Action::RestorePaths(texts(s.all()))
             }
         }
+        "rm" => {
+            let s = scan(a, "", "", &["pathspec-from-file"]);
+            if s.has(&["-n", "--dry-run"]) {
+                Action::Allow
+            } else if s.any_dynamic() || s.has(&["--pathspec-from-file"]) || any_complex_magic(s.all()) {
+                Action::Dynamic
+            } else if s.all().next().is_none() {
+                Action::Allow
+            } else {
+                Action::TouchPaths { sub: "rm".into(), paths: texts(s.all()) }
+            }
+        }
+        "mv" => {
+            let s = scan(a, "", "", &[]);
+            if s.has(&["-n", "--dry-run"]) {
+                Action::Allow
+            } else if s.any_dynamic() || any_complex_magic(s.all()) {
+                Action::Dynamic
+            } else if s.all().next().is_none() {
+                Action::Allow
+            } else {
+                Action::TouchPaths { sub: "mv".into(), paths: texts(s.all()) }
+            }
+        }
+        "checkout-index" => {
+            let s = scan(a, "", "u", &["prefix", "stage"]);
+            if s.has(&["-n", "--dry-run", "--temp"]) {
+                Action::Allow
+            } else if s.has(&["-a", "--all"]) {
+                Action::Rewrite("checkout-index".into())
+            } else if s.has(&["--stdin"]) || s.any_dynamic() || any_complex_magic(s.all()) {
+                Action::Dynamic
+            } else if s.all().next().is_none() {
+                Action::Allow
+            } else {
+                Action::TouchPaths { sub: "checkout-index".into(), paths: texts(s.all()) }
+            }
+        }
+        "merge-file" => {
+            let s = scan(a, "L", "", &["marker-size"]);
+            if s.has(&["-p", "--stdout"]) {
+                Action::Allow
+            } else {
+                match s.all().next() {
+                    None => Action::Allow,
+                    Some(w) if w.is_dynamic() || w.lit().is_some_and(|p| parse_pathspec(p).complex_magic) => {
+                        Action::Dynamic
+                    }
+                    Some(w) => Action::TouchPaths {
+                        sub: "merge-file".into(),
+                        paths: vec![w.text().to_string()],
+                    },
+                }
+            }
+        }
+        "read-tree" => {
+            let s = scan(a, "", "", &["prefix", "index-output"]);
+            if s.has(&["-n", "--dry-run"]) {
+                Action::Allow
+            } else {
+                Action::Rewrite("read-tree".into())
+            }
+        }
+        "sparse-checkout" => {
+            let s = scan(a, "", "", &[]);
+            match s.pos.first() {
+                None => Action::Allow,
+                Some(Word::Dynamic(_)) => Action::Dynamic,
+                Some(Word::Lit(k)) if k == "list" => Action::Allow,
+                Some(Word::Lit(k)) => Action::Rewrite(format!("sparse-checkout {k}")),
+            }
+        }
+        "bisect" => {
+            let s = scan(a, "", "", &[]);
+            match s.pos.first() {
+                None => Action::Allow,
+                Some(Word::Dynamic(_)) => Action::Dynamic,
+                Some(Word::Lit(k)) if matches!(k.as_str(), "log" | "visualize" | "view" | "terms" | "help") => {
+                    Action::Allow
+                }
+                Some(Word::Lit(_)) => Action::Rewrite("bisect".into()),
+            }
+        }
+        "update-index" => {
+            let s = scan(a, "", "", &["cacheinfo", "chmod", "index-version"]);
+            let mutates_flags = s.has(&[
+                "--add",
+                "--remove",
+                "--force-remove",
+                "--replace",
+                "--cacheinfo",
+                "--index-info",
+                "--stdin",
+                "--chmod",
+                "--assume-unchanged",
+                "--no-assume-unchanged",
+                "--skip-worktree",
+                "--no-skip-worktree",
+                "--again",
+                "-g",
+                "--unresolve",
+                "--info-only",
+            ]);
+            if !mutates_flags && s.all().next().is_none() && s.has(&["--refresh", "--really-refresh", "-q"]) {
+                Action::Allow
+            } else {
+                Action::Rewrite("update-index".into())
+            }
+        }
+        "update-ref" | "filter-branch" => Action::Rewrite(sub.to_string()),
         "checkout" => {
             let s = scan(a, "bB", "", &["orphan", "conflict", "pathspec-from-file"]);
             if s.has(&["-f", "--force"]) {
@@ -515,12 +869,12 @@ pub fn classify(c: &GitCall) -> Action {
             } else if s.has(&["-b", "-B", "--orphan", "--detach", "-d"]) {
                 Action::Switch
             } else if s.dd {
-                if s.after.iter().any(Word::is_dynamic) {
+                if s.after.iter().any(Word::is_dynamic) || any_complex_magic(s.after.iter()) {
                     Action::Dynamic
                 } else {
                     Action::RestorePaths(texts(s.after.iter()))
                 }
-            } else if s.has(&["--pathspec-from-file"]) {
+            } else if s.has(&["--pathspec-from-file"]) || any_complex_magic(s.pos.iter()) {
                 Action::Dynamic
             } else {
                 match s.pos.as_slice() {
@@ -568,8 +922,13 @@ pub fn classify(c: &GitCall) -> Action {
             Action::Rewrite(sub.to_string())
         }
         "apply" => {
-            let s = scan(a, "", "", &[]);
-            if s.has(&["--check", "--stat", "--numstat", "--summary"]) {
+            let s = scan(
+                a,
+                "pC",
+                "",
+                &["directory", "exclude", "include", "whitespace", "build-fake-ancestor"],
+            );
+            if s.has(&["--check", "--stat", "--numstat", "--summary"]) && !s.has(&["--apply"]) {
                 Action::Allow
             } else {
                 Action::Rewrite("apply".to_string())
@@ -592,7 +951,7 @@ pub fn classify(c: &GitCall) -> Action {
             let s = scan(a, "", "", &[]);
             match s.pos.first() {
                 Some(Word::Dynamic(_)) => Action::Dynamic,
-                Some(Word::Lit(k)) if k == "update" || k == "deinit" => {
+                Some(Word::Lit(k)) if matches!(k.as_str(), "update" | "deinit" | "foreach") => {
                     Action::Submodule(k.clone())
                 }
                 _ => Action::Allow,
@@ -649,11 +1008,129 @@ pub fn sets_tcas_allow(s: &Simple) -> bool {
     })
 }
 
-/// A command run by `eval` or `sh -c` whose program is computed (`eval "$x"`,
-/// `bash -c "$CMD"`): it may be git (harness.md section 5.1, "识别不了的时候").
+/// Protected session identity variables that a session may neither set nor clear.
+pub const SESSION_VARS: &[&str] = &[
+    "TCAS_SESSION",
+    "CLAUDE_CODE_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "TCAS_HOOK_PID",
+];
+
+fn match_session_var(name: &str) -> Option<&'static str> {
+    SESSION_VARS.iter().copied().find(|v| *v == name)
+}
+
+/// Returns the session identity variable touched if `s` sets, exports, unsets,
+/// or clears (`env -i` / `arch -c`) any of [`SESSION_VARS`].
+pub fn touches_session_env(s: &Simple) -> Option<&'static str> {
+    if s.cleared_env {
+        return Some("TCAS_SESSION");
+    }
+    for (k, _) in &s.env {
+        if let Some(v) = match_session_var(k) {
+            return Some(v);
+        }
+    }
+    for k in &s.unset_env {
+        if let Some(v) = match_session_var(k) {
+            return Some(v);
+        }
+    }
+    let head = s.words.first().and_then(Word::lit).map(shell::basename);
+    if matches!(
+        head,
+        Some("export" | "declare" | "typeset" | "readonly" | "local" | "unset" | "env" | "set")
+    ) {
+        for w in s.words.iter().skip(1) {
+            let t = w.text();
+            let name = t.split_once('=').map(|(k, _)| k).unwrap_or(t);
+            if let Some(v) = match_session_var(name) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Whether `s` sets or exports `GIT_CONFIG*` environment variables that can
+/// override repository/global git hook configuration.
+pub fn sets_git_config_env(s: &Simple) -> bool {
+    let is_git_cfg = |k: &str| k == "GIT_CONFIG" || k.starts_with("GIT_CONFIG_");
+    if s.env.iter().any(|(k, _)| is_git_cfg(k)) {
+        return true;
+    }
+    let setter = s.words.first().and_then(Word::lit).map(shell::basename);
+    matches!(
+        setter,
+        Some("export" | "declare" | "typeset" | "readonly" | "local" | "env" | "set")
+    ) && s.words.iter().skip(1).any(|w| {
+        let t = w.text();
+        let name = t.split_once('=').map(|(k, _)| k).unwrap_or(t);
+        is_git_cfg(name)
+    })
+}
+
+/// A command whose program is computed (`$G reset --hard`, `$(echo git) stash`,
+/// `eval "$x"`, `bash -c "$CMD"`, `env -S "$CMD"`), or a shell / `source` call
+/// reading script commands from standard input, a dynamic path, or process
+/// substitution (`echo ... | bash`, `bash <<< ...`, `source <(...)`).
 pub fn dynamic_script(s: &Simple) -> bool {
-    s.words.first().is_some_and(Word::is_dynamic)
-        && s.wrapped_by.iter().any(|w| w == "eval" || w.ends_with(" -c"))
+    let Some(first) = s.words.first() else {
+        return false;
+    };
+    if first.is_dynamic() {
+        return true;
+    }
+    let Some(head) = first.lit().map(shell::basename) else {
+        return false;
+    };
+    if matches!(head, "source" | ".") {
+        return s.words.get(1).is_some_and(Word::is_dynamic);
+    }
+    if matches!(head, "bash" | "sh" | "zsh" | "dash" | "ksh" | "ash") {
+        let mut i = 1;
+        let mut has_dash_s = false;
+        while let Some(w) = s.words.get(i) {
+            let Some(lit) = w.lit() else {
+                // Dynamic option or dynamic script path (`bash "$SCRIPT"`, `bash <(...)`).
+                return true;
+            };
+            if lit == "--" {
+                i += 1;
+                break;
+            }
+            if matches!(lit, "--version" | "--help") {
+                return false;
+            }
+            if lit == "-" {
+                return true;
+            }
+            if lit.starts_with('-') || lit.starts_with('+') {
+                if lit.starts_with('-')
+                    && !lit.starts_with("--")
+                    && lit[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && lit[1..].contains('s')
+                {
+                    has_dash_s = true;
+                }
+                if matches!(lit, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if has_dash_s {
+            return true;
+        }
+        match s.words.get(i) {
+            Some(script) => return script.is_dynamic() || script.lit() == Some("-"),
+            None => return s.stdin_fed,
+        }
+    }
+    false
 }
 
 /// harness.md 5.5: the whole command is one plain `tcas` command. Returns its arguments.
@@ -962,12 +1439,15 @@ mod tests {
         for c in [
             "git stash list",
             "git stash show -p",
-            "git stash pop",
-            "git stash apply stash@{1}",
             "git stash drop",
         ] {
             assert_eq!(one(c), Action::Allow, "{c}");
         }
+        assert_eq!(one("git stash pop"), Action::Rewrite(s("stash pop")));
+        assert_eq!(
+            one("git stash apply stash@{1}"),
+            Action::Rewrite(s("stash apply"))
+        );
         assert_eq!(one("git stash $X"), Action::Dynamic);
         assert_eq!(one("git stash branch b"), Action::Switch);
     }
@@ -1378,11 +1858,21 @@ mod tests {
 
     #[test]
     fn computed_scripts_are_dynamic() {
-        for cmd in [r#"eval "$x""#, r#"bash -c "$CMD""#, r#"sh -c "$(cat script)""#] {
+        for cmd in [
+            r#"eval "$x""#,
+            r#"bash -c "$CMD""#,
+            r#"sh -c "$(cat script)""#,
+            "$EDITOR a.txt",
+            "G=git; $G reset --hard",
+            r#"env -S "$CMD""#,
+            "echo 'git reset --hard' | bash",
+            "bash <<< 'git reset --hard'",
+            "source <(echo 'git reset --hard')",
+        ] {
             let p = parse(cmd, "/w", Some(HOME));
             assert!(p.commands.iter().any(dynamic_script), "{cmd}: {p:?}");
         }
-        for cmd in [r#"bash -c "echo $HOME""#, "$EDITOR a.txt", r#"eval "echo $x""#] {
+        for cmd in [r#"bash -c "echo $HOME""#, r#"eval "echo $x""#, "sh script.sh"] {
             let p = parse(cmd, "/w", Some(HOME));
             assert!(!p.commands.iter().any(dynamic_script), "{cmd}: {p:?}");
         }
@@ -1459,5 +1949,74 @@ mod tests {
         assert_eq!(wd("git --git-dir /r/app/.git --work-tree /r/app stash"), "/r/app");
         assert_eq!(wd("git -C api --git-dir=.git stash"), "/w/api");
         assert_eq!(wd("git --git-dir=/srv/bare.git log"), "/srv/bare.git");
+    }
+
+    #[test]
+    fn destructive_git_subcommands_hook_config_and_session_vars() {
+        assert_eq!(
+            one("git rm a.ts"),
+            Action::TouchPaths { sub: s("rm"), paths: sv(&["a.ts"]) }
+        );
+        assert_eq!(one("git rm -n a.ts"), Action::Allow);
+        assert_eq!(
+            one("git mv a.ts b.ts"),
+            Action::TouchPaths { sub: s("mv"), paths: sv(&["a.ts", "b.ts"]) }
+        );
+        assert_eq!(
+            one("git checkout-index -f a.ts"),
+            Action::TouchPaths { sub: s("checkout-index"), paths: sv(&["a.ts"]) }
+        );
+        assert_eq!(one("git checkout-index -a"), Action::Rewrite(s("checkout-index")));
+        assert_eq!(
+            one("git merge-file cur.ts base.ts other.ts"),
+            Action::TouchPaths { sub: s("merge-file"), paths: sv(&["cur.ts"]) }
+        );
+        assert_eq!(one("git merge-file -p cur.ts base.ts other.ts"), Action::Allow);
+        assert_eq!(one("git read-tree HEAD"), Action::Rewrite(s("read-tree")));
+        assert_eq!(one("git sparse-checkout set src"), Action::Rewrite(s("sparse-checkout set")));
+        assert_eq!(one("git sparse-checkout list"), Action::Allow);
+        assert_eq!(one("git bisect start"), Action::Rewrite(s("bisect")));
+        assert_eq!(one("git bisect log"), Action::Allow);
+        assert_eq!(one("git update-index --force-remove a.ts"), Action::Rewrite(s("update-index")));
+        assert_eq!(one("git update-index -q --refresh"), Action::Allow);
+        assert_eq!(one("git update-ref -d HEAD"), Action::Rewrite(s("update-ref")));
+        assert_eq!(one("git filter-branch --tree-filter true"), Action::Rewrite(s("filter-branch")));
+        assert_eq!(one("git submodule foreach 'git reset --hard'"), Action::Submodule(s("foreach")));
+        assert_eq!(one("git apply --stat --apply p.diff"), Action::Rewrite(s("apply")));
+        assert_eq!(one("git add ':(icase).'"), Action::AddAll);
+        assert_eq!(one("git add '*.rs'"), Action::AddAll);
+
+        for hc in [
+            "git -c core.hooksPath=/dev/null commit -m x",
+            "git -c hook.tcas-pre-commit.command=true commit -m x",
+            r#"git -c "$K" commit -m x"#,
+            "git --config-env=core.hooksPath=EVIL commit -m x",
+            "git config core.hooksPath /dev/null",
+            "git config --unset-all include.path",
+            "git config set hook.pre-commit.command true",
+            "git config -e",
+        ] {
+            assert_eq!(one(hc), Action::HookConfig, "{hc}");
+        }
+        assert_eq!(one("git config --local --get-all include.path"), Action::Allow);
+        assert_eq!(one("git config user.email a@b.com"), Action::Allow);
+
+        for sv_cmd in [
+            "TCAS_SESSION=claude:victim tcas status",
+            "export CLAUDE_CODE_SESSION_ID=victim",
+            "unset ANTIGRAVITY_CONVERSATION_ID",
+            "env -u TCAS_SESSION git commit -m x",
+            "env -i git commit -m x",
+        ] {
+            let p = parse(sv_cmd, "/w", None);
+            assert!(p.commands.iter().any(|c| touches_session_env(c).is_some()), "{sv_cmd}");
+        }
+        for gc_cmd in [
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+            "export GIT_CONFIG_GLOBAL=/tmp/evil",
+        ] {
+            let p = parse(gc_cmd, "/w", None);
+            assert!(p.commands.iter().any(sets_git_config_env), "{gc_cmd}");
+        }
     }
 }

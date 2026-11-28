@@ -4,11 +4,12 @@
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tcas_core::guard;
-use tcas_core::proto::{HookRequest, HookResponse, HookTool};
-use tcas_core::shell;
+use tcas_core::proto::{HookRequest, HookTool};
 
-use super::{Local, abs, approved, bash_dirs, contact, harness_pid, protected_in, unavailable};
+use super::{
+    Local, PreBashDecision, PreBashParams, abs, check_pre_bash, contact, denial_text, harness_pid,
+    unavailable,
+};
 
 const EDIT_TOOLS: &[&str] = &[
     "edit_file",
@@ -27,6 +28,8 @@ const READ_TOOLS: &[&str] = &[
     "find_by_name",
     "list_dir",
 ];
+
+const BG_HOW: &str = "run_command tool, WaitMsBeforeAsync: 500";
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str).filter(|x| !x.is_empty())
@@ -91,29 +94,6 @@ pub fn disabled(input: &str) -> i32 {
     0
 }
 
-/// The denial as the model reads it: tcasd's reason, then how to wait with
-/// AGY's background commands (`run_command`, `WaitMsBeforeAsync: 500`).
-fn denial_text(r: &HookResponse) -> String {
-    let mut t = r.reason.clone().unwrap_or_else(|| "tcas: refused.".into());
-    if let Some(w) = &r.wait_command {
-        let (it, file) = if r.wait_many { ("them", "these files") } else { ("it", "this file") };
-        if r.needs_user {
-            t.push_str(&format!(
-                "\nTo be told when {it} {} free, run this as a background command (run_command tool, \
-                 WaitMsBeforeAsync: 500):\n  {w}\nIt returns only after the user has dealt with {it}.",
-                if r.wait_many { "are" } else { "is" }
-            ));
-        } else {
-            t.push_str(&format!(
-                "\nTo wait for {it}, run this as a background command (run_command tool, WaitMsBeforeAsync: 500):\n  \
-                 {w}\nThen keep working on something that does not depend on {file}, or end your turn. You will\nbe \
-                 told when the lease is yours. Otherwise tell the user."
-            ));
-        }
-    }
-    t
-}
-
 fn any_agy_marked(local: &Local) -> bool {
     std::fs::read_dir(local.home.sessions_dir())
         .ok()
@@ -121,6 +101,24 @@ fn any_agy_marked(local: &Local) -> bool {
         .flatten()
         .flatten()
         .any(|e| e.file_name().to_string_lossy().starts_with("agy:"))
+}
+
+fn extract_parent_session(v: &Value, session: &str) -> Option<String> {
+    for k in [
+        "parentConversationId",
+        "parentSessionId",
+        "parent_conversation_id",
+        "parent_session_id",
+        "invokerConversationId",
+    ] {
+        if let Some(p) = s(v, k).map(str::trim).filter(|p| !p.is_empty() && *p != session) {
+            return Some(p.to_string());
+        }
+    }
+    std::env::var("ANTIGRAVITY_PARENT_CONVERSATION_ID")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty() && p != session)
 }
 
 pub fn run(input: &str) -> i32 {
@@ -164,16 +162,18 @@ pub fn run(input: &str) -> i32 {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "/".into());
-    let cwd = std::fs::canonicalize(&cwd_raw).map(|p| p.to_string_lossy().into_owned()).unwrap_or(cwd_raw);
+    let cwd = abs("/", &cwd_raw);
 
     let tc = v.get("toolCall").cloned().unwrap_or(Value::Null);
     let tool_name = s(&tc, "name").unwrap_or("").to_string();
     let call_id = s(&tc, "id").unwrap_or("").to_string();
     let args = tc.get("args").cloned().unwrap_or(Value::Null);
     let last_user_input = s(&v, "lastUserInput").map(str::to_string);
+    let parent_session = extract_parent_session(&v, &session);
     // In AGY, `invoke_subagent` conversations carry `lastUserInput == ""` on
-    // every hook event while sharing the parent's `agy` process.
-    let subagent_candidate = last_user_input.is_none();
+    // every hook event while sharing the parent's `agy` process, or explicitly
+    // name their parent conversation.
+    let subagent_candidate = last_user_input.is_none() || parent_session.is_some();
 
     let deadline =
         started + Duration::from_secs(configured_timeout(&event, &tool_name)).saturating_sub(Duration::from_secs(1));
@@ -188,6 +188,7 @@ pub fn run(input: &str) -> i32 {
         pid,
         pid_started_at,
         subagent_candidate,
+        parent_session,
         workspace_dirs: workspace_dirs.clone(),
         ..HookRequest::default()
     };
@@ -232,13 +233,26 @@ pub fn run(input: &str) -> i32 {
         }
         "PreToolUse" if EDIT_TOOLS.contains(&tool_name.as_str()) => {
             let paths = edit_paths(&args, &cwd);
+            if paths.is_empty() {
+                if known || local.has_workspaces() {
+                    decision(
+                        "deny",
+                        &format!("tcas: {tool_name} hook input has no target file path; refusing edit to stay safe."),
+                        None,
+                    );
+                }
+                return 0;
+            }
             for p in &paths {
-                if let Some(reason) = local.protected(p) {
+                if let Some(reason) = local.protected(&cwd, &workspace_dirs, p) {
                     decision("deny", &reason, None);
                     return 0;
                 }
             }
-            if !paths.iter().any(|p| local.managed(p) || in_extra_ws_dir(&local, &cwd, &workspace_dirs, p)) {
+            if !paths
+                .iter()
+                .any(|p| local.managed(p) || local.in_extra_ws_dir(&cwd, &workspace_dirs, p))
+            {
                 // 0-byte stdout passes through to AGY's own permission flow.
                 return 0;
             }
@@ -251,14 +265,14 @@ pub fn run(input: &str) -> i32 {
             };
             let h = HookRequest { event: "pre_tool".into(), tool: Some(tool), ..base };
             match contact(&local, &h, deadline) {
-                Ok(r) if r.decision.as_deref() == Some("deny") => decision("deny", &denial_text(&r), None),
+                Ok(r) if r.decision.as_deref() == Some("deny") => decision("deny", &denial_text(&r, BG_HOW), None),
                 Ok(_) => {}
                 Err(e) => decision("deny", &unavailable(&e), None),
             }
             0
         }
         "PreToolUse" if tool_name == "run_command" => {
-            pre_command(&local, &args, &call_id, &cwd, &sid, base, deadline);
+            pre_command(&local, &args, &call_id, &cwd, &sid, known, base, deadline);
             0
         }
         "PreToolUse" => {
@@ -270,7 +284,7 @@ pub fn run(input: &str) -> i32 {
             let tool = match tool_name.as_str() {
                 t if EDIT_TOOLS.contains(&t) => {
                     let paths = edit_paths(&args, &cwd);
-                    let extra = paths.iter().any(|p| in_extra_ws_dir(&local, &cwd, &workspace_dirs, p));
+                    let extra = paths.iter().any(|p| local.in_extra_ws_dir(&cwd, &workspace_dirs, p));
                     let outside =
                         local.managed(&cwd) && paths.iter().any(|p| local.root_of(p).is_none() && !local.is_exempt(p));
                     if !(known || paths.iter().any(|p| local.managed(p)) || extra || outside) {
@@ -292,15 +306,15 @@ pub fn run(input: &str) -> i32 {
                         return 0;
                     }
                     // In AGY, `PostToolUse` for `run_command` fires when the command
-                    // actually terminates (even if it transitioned to background), so
-                    // `background_id` is `None` here: `post_tool` closes and reconciles
-                    // the window immediately.
+                    // actually terminates (even if it transitioned to background or was
+                    // `IsDaemon`), so `background_id` is `None`: `post_tool` closes and
+                    // reconciles the window (`call_id`, `bg:<call_id>`, or `bg:daemon:<call_id>`).
                     HookTool {
                         kind: "bash".into(),
                         call_id,
                         name: Some(tool_name),
                         command: cmd_str(&args).map(str::to_string),
-                        background: is_bg_args(&args),
+                        background: false,
                         background_id: None,
                         failed,
                         ..HookTool::default()
@@ -308,7 +322,7 @@ pub fn run(input: &str) -> i32 {
                 }
                 t if READ_TOOLS.contains(&t) => {
                     let paths = read_paths(&args, &cwd);
-                    let extra = paths.iter().any(|p| in_extra_ws_dir(&local, &cwd, &workspace_dirs, p));
+                    let extra = paths.iter().any(|p| local.in_extra_ws_dir(&cwd, &workspace_dirs, p));
                     if !(known || paths.iter().any(|p| local.managed(p)) || extra) {
                         empty_json();
                         return 0;
@@ -358,11 +372,16 @@ pub fn run(input: &str) -> i32 {
 }
 
 fn edit_paths(args: &Value, cwd: &str) -> Vec<String> {
-    ["Path", "TargetFile", "AbsolutePath", "file_path"]
-        .iter()
-        .filter_map(|k| s(args, k))
-        .map(|p| abs(cwd, p))
-        .collect()
+    let mut out: Vec<String> = Vec::new();
+    for k in ["Path", "TargetFile", "AbsolutePath", "file_path"] {
+        if let Some(p) = s(args, k) {
+            let a = abs(cwd, p);
+            if !out.contains(&a) {
+                out.push(a);
+            }
+        }
+    }
+    out
 }
 
 fn workspace_paths(v: &Value, cwd: &str) -> Vec<String> {
@@ -382,15 +401,6 @@ fn workspace_paths(v: &Value, cwd: &str) -> Vec<String> {
     out
 }
 
-fn in_extra_ws_dir(local: &Local, cwd: &str, ws_dirs: &[String], path: &str) -> bool {
-    local.managed(cwd)
-        && ws_dirs.iter().any(|d| {
-            local.root_of(d).is_none()
-                && !local.is_exempt(d)
-                && tcas_core::abspath::contains(d, path, false)
-        })
-}
-
 fn read_paths(args: &Value, cwd: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for k in ["Path", "AbsolutePath", "SearchPath", "SearchDirectory", "DirectoryPath", "file_path", "path"] {
@@ -408,88 +418,76 @@ fn cmd_str(args: &Value) -> Option<&str> {
     s(args, "CommandLine").or_else(|| s(args, "command"))
 }
 
-fn is_bg_args(args: &Value) -> bool {
+fn cmd_field(args: &Value) -> Option<&str> {
+    args.get("CommandLine")
+        .and_then(Value::as_str)
+        .or_else(|| args.get("command").and_then(Value::as_str))
+}
+
+fn is_wait_bg(args: &Value) -> bool {
     let is_daemon = args.get("IsDaemon").and_then(Value::as_bool).unwrap_or(false);
     let wait_ms = args.get("WaitMsBeforeAsync").and_then(Value::as_i64);
     is_daemon || wait_ms.is_some_and(|w| w <= 500)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pre_command(
     local: &Local,
     args: &Value,
     call_id: &str,
     cwd: &str,
     sid: &str,
+    known: bool,
     base: HookRequest,
     deadline: Instant,
 ) {
-    let Some(command) = cmd_str(args) else { return };
-    let background = is_bg_args(args);
-    let home = tcas_sys::home::user_home().map(|h| h.to_string_lossy().into_owned());
-    let parsed = shell::parse(command, cwd, home.as_deref());
-    let approve = local.ws_config(cwd).is_none_or(|c| c.bash.approve_tcas);
-
-    if let Some(tcas_args) = guard::tcas_command(&parsed) {
-        let words: Vec<&str> = tcas_args.iter().map(String::as_str).filter(|a| *a != "--json").collect();
-        let is_wait = words.len() >= 2 && words[0] == "lease" && words[1] == "wait";
-        let approved = approved(&words);
-        if is_wait && !background {
-            if approve {
+    let command = match cmd_field(args) {
+        Some(c) if c.trim().is_empty() => return,
+        Some(c) => c,
+        None => {
+            if known || local.has_workspaces() {
                 decision(
-                    "allow",
-                    "tcas lease wait runs in the background (tcas)",
-                    Some(json!({ "WaitMsBeforeAsync": 500 })),
+                    "deny",
+                    "tcas: run_command hook input has no CommandLine; refusing tool call to stay safe.",
+                    None,
                 );
-            } else {
-                decision("deny", &wait_in_background(command), None);
             }
             return;
         }
-        if approved && approve {
-            decision("allow", "tcas command for sessions (tcas)", None);
-        }
-        return;
-    }
-    if guard::has_tcas_wait(&parsed) && !background {
-        decision("deny", &wait_in_background(command), None);
-        return;
-    }
-    if let Some(reason) = protected_in(local, &parsed) {
-        decision("deny", &reason, None);
-        return;
-    }
-
-    let dirs = bash_dirs(cwd, &parsed);
-    let concerns = dirs
-        .iter()
-        .any(|d| local.managed(d) || in_extra_ws_dir(local, cwd, &base.workspace_dirs, d));
-    let known = local.marked(sid) || (base.subagent_candidate && any_agy_marked(local));
-    if !(concerns || known) {
-        return;
-    }
-    let bg_id = background.then(|| call_id.to_string()).filter(|id| !id.is_empty());
-    let tool = HookTool {
-        kind: "bash".into(),
-        call_id: call_id.to_string(),
-        name: Some("run_command".into()),
-        command: Some(command.to_string()),
-        background,
-        background_id: bg_id,
-        ..HookTool::default()
     };
-    let h = HookRequest { event: "pre_tool".into(), tool: Some(tool), ..base };
-    match contact(local, &h, deadline) {
-        Ok(r) if r.decision.as_deref() == Some("deny") => decision("deny", &denial_text(&r), None),
-        Ok(_) => {}
-        Err(e) if concerns => decision("deny", &unavailable(&e), None),
-        Err(_) => {}
+    let is_daemon = args.get("IsDaemon").and_then(Value::as_bool).unwrap_or(false);
+    let wait_bg = is_wait_bg(args);
+    // In AGY, any `run_command` may transition to an in-turn async task once
+    // `WaitMsBeforeAsync` (<= 10s) elapses; `IsDaemon: true` outlives `Stop(fullyIdle: true)`.
+    let tool_bg_id = if !call_id.is_empty() {
+        if is_daemon {
+            Some(format!("daemon:{call_id}"))
+        } else {
+            Some(call_id.to_string())
+        }
+    } else {
+        None
+    };
+    let known_session = local.marked(sid) || (base.subagent_candidate && any_agy_marked(local));
+    let params = PreBashParams {
+        command,
+        cwd,
+        tool_name: "run_command",
+        call_id,
+        wait_is_bg: wait_bg,
+        tool_bg: tool_bg_id.is_some(),
+        tool_bg_id,
+        known_session,
+        bg_how: BG_HOW,
+    };
+    match check_pre_bash(local, params, base, deadline) {
+        PreBashDecision::PassThrough => {}
+        PreBashDecision::AllowTcas => decision("allow", "tcas command for sessions (tcas)", None),
+        PreBashDecision::RewriteWaitToBackground => decision(
+            "allow",
+            "tcas lease wait runs in the background (tcas)",
+            Some(json!({ "WaitMsBeforeAsync": 500 })),
+        ),
+        PreBashDecision::Deny(reason) => decision("deny", &reason, None),
     }
-}
-
-fn wait_in_background(command: &str) -> String {
-    let one: String = command.lines().next().unwrap_or("").chars().take(200).collect();
-    format!(
-        "tcas: tcas lease wait can run for a long time and must not hold up this turn. Run it on its own, as a \
-         background command (run_command tool, WaitMsBeforeAsync: 500), not inside a longer command line:\n  {one}"
-    )
 }

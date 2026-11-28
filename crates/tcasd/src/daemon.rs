@@ -1,15 +1,18 @@
 //! Shared daemon state, errors and caller identity.
 
-use std::path::PathBuf;
+use std::cmp::Reverse;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Condvar, Mutex, MutexGuard, RwLock};
 use std::time::SystemTime;
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use tcas_core::abspath;
 use tcas_core::config::GlobalConfig;
 use tcas_core::exempt::ExemptDir;
 use tcas_core::proto::code;
+use tcas_sys::fsys;
 use tcas_sys::home::Home;
 
 use crate::git::Git;
@@ -230,26 +233,82 @@ pub fn identify(
                 )
                 .ok();
             subagent = aliased.is_some();
-            Some(aliased.unwrap_or_else(|| s.to_string()))
+            let resolved = aliased.unwrap_or_else(|| s.to_string());
+            if let Some(row) = store::session(c, &resolved)?
+                && let Some(pid) = row.pid
+            {
+                let matches_ancestor = match row.pid_started_at {
+                    Some(st) => ancestors.iter().any(|a| a.pid == pid && (a.started_at - st).abs() <= 1),
+                    None => ancestors.iter().any(|a| a.pid == pid),
+                };
+                if !matches_ancestor {
+                    return Err(Fail::refused(format!(
+                        "session {resolved} belongs to another process; a session may not act as another session"
+                    )));
+                }
+            }
+            Some(resolved)
         }
         None => {
-            // The newest live session of the nearest registered ancestor
-            // (after /clear the process also has the ended session before it).
+            // The newest live session of the nearest registered ancestor,
+            // preferring cwd/workspace affinity when one process hosts several
+            // sessions (e.g. AGY IDE). Ended sessions are never resurrected
+            // through ancestor PID matching.
             let mut found = None;
             if !ancestors.is_empty() {
-                let mut all = store::sessions(c)?;
-                // Live ones first, newest first.
-                all.sort_by_key(|s| (s.state == "ended", -s.started_at));
-                'outer: for a in ancestors {
-                    for s in &all {
-                        if let (Some(pid), Some(st)) = (s.pid, s.pid_started_at)
-                            && a.pid == pid
-                            && (a.started_at - st).abs() <= 1
-                        {
-                            found = Some(s.id.clone());
-                            break 'outer;
-                        }
+                let all: Vec<store::SessionRow> = store::sessions(c)?
+                    .into_iter()
+                    .filter(|s| s.state != "ended")
+                    .collect();
+                let roots = store::roots(c).unwrap_or_default();
+                let ws_of_path = |p: &str| -> Option<String> {
+                    roots.iter().find(|r| abspath::contains(&r.path, p, r.ci)).map(|r| r.workspace.clone())
+                };
+                let cwd_ws = ws_of_path(cwd);
+                for a in ancestors {
+                    let mut matching: Vec<&store::SessionRow> = all
+                        .iter()
+                        .filter(|s| {
+                            matches!(
+                                (s.pid, s.pid_started_at),
+                                (Some(pid), Some(st)) if a.pid == pid && (a.started_at - st).abs() <= 1
+                            )
+                        })
+                        .collect();
+                    if matching.is_empty() {
+                        continue;
                     }
+                    let same_cwd = |s: &store::SessionRow| -> bool {
+                        cwd != "/"
+                            && s.cwd.as_deref().is_some_and(|sc| {
+                                sc != "/" && {
+                                    let ci = fsys::case_insensitive(Path::new(sc));
+                                    abspath::contains(sc, cwd, ci) || abspath::contains(cwd, sc, ci)
+                                }
+                            })
+                    };
+                    let same_ws = |s: &store::SessionRow| -> bool {
+                        let Some(target_ws) = cwd_ws.as_deref() else { return false };
+                        if s.cwd.as_deref().and_then(&ws_of_path).as_deref() == Some(target_ws) {
+                            return true;
+                        }
+                        let in_sw: i64 = c
+                            .query_row(
+                                "SELECT COUNT(*) FROM session_ws WHERE session=?1 AND workspace=?2",
+                                rusqlite::params![s.id, target_ws],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        if in_sw > 0 {
+                            return true;
+                        }
+                        store::leases_session(c, &s.id)
+                            .map(|ls| ls.iter().any(|l| l.workspace == target_ws))
+                            .unwrap_or(false)
+                    };
+                    matching.sort_by_key(|s| (!same_cwd(s), !same_ws(s), Reverse(s.started_at)));
+                    found = matching.first().map(|s| s.id.clone());
+                    break;
                 }
             }
             found
@@ -307,10 +366,15 @@ pub fn seen(c: &Connection, home: &Home, sid: &str, s: &Seen, now: i64) -> R<Opt
             clear_stalled_for_session(c, sid, now)?;
         }
         Some(row) => {
+            let (keep_pid, keep_at) = if row.state == "ended" && s.pid.is_none() {
+                (None, None)
+            } else {
+                (pid.or(row.pid), pid_at.or(row.pid_started_at))
+            };
             c.execute(
                 "UPDATE session SET state='active', ended_at=NULL, last_seen_at=?2, cwd=COALESCE(?3, cwd), \
-                 pid=COALESCE(?4, pid), pid_started_at=COALESCE(?5, pid_started_at) WHERE id=?1",
-                rusqlite::params![sid, now, s.cwd, pid, pid_at],
+                 pid=?4, pid_started_at=?5 WHERE id=?1",
+                rusqlite::params![sid, now, s.cwd, keep_pid, keep_at],
             )?;
             clear_stalled_for_session(c, sid, now)?;
             if row.state == "ended" {

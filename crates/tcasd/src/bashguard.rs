@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use tcas_core::guard::{self, Action, GitCall};
+use tcas_core::protect::{self, ProtectedHit};
 use tcas_core::shell::{self, Parsed};
 use tcas_core::{abspath, brief, lease, relpath};
 use tcas_core::human::short_session;
@@ -67,7 +68,8 @@ fn checkout_of<'a>(env: &'a Env, dir: &str) -> Option<Checkout<'a>> {
     Some(Checkout { ws, root: root.name.clone(), abs: ws.repo_abs(&root.name, &best), dir: best })
 }
 
-/// Leases of other sessions in this checkout (not in checkouts nested in it).
+/// Leases of other sessions in this checkout (not in checkouts nested in it,
+/// except enclosing directory leases).
 fn others_in(env: &Env, co: &Checkout, me: &str) -> R<Vec<LeaseRow>> {
     let ci = co.ws.ci(&co.root);
     let mine_key = relpath::key(&co.dir, ci);
@@ -76,10 +78,25 @@ fn others_in(env: &Env, co: &Checkout, me: &str) -> R<Vec<LeaseRow>> {
         .into_iter()
         .filter(|l| l.session != me && l.root == co.root)
         .filter(|l| match &l.repo {
-            Some(r) => relpath::key(r, ci) == mine_key,
+            Some(r) => {
+                relpath::key(r, ci) == mine_key
+                    || (l.is_prefix && relpath::contains(&l.path_key, &mine_key))
+            }
             // A directory lease spanning checkouts counts in each of them.
             None => l.is_prefix && (relpath::contains(&l.path_key, &mine_key) || relpath::contains(&mine_key, &l.path_key)),
         })
+        .collect())
+}
+
+/// Leases of other sessions in checkouts nested beneath `co` (for `git submodule`).
+fn others_under(env: &Env, co: &Checkout, me: &str) -> R<Vec<LeaseRow>> {
+    let ci = co.ws.ci(&co.root);
+    let mine_key = relpath::key(&co.dir, ci);
+    let all = store::leases_ws(env.c, &co.ws.row.id)?;
+    Ok(all
+        .into_iter()
+        .filter(|l| l.session != me && l.root == co.root)
+        .filter(|l| relpath::contains(&mine_key, &l.path_key) || (l.is_prefix && relpath::contains(&l.path_key, &mine_key)))
         .collect())
 }
 
@@ -107,17 +124,27 @@ fn refuse(rule: &'static str, co: &Checkout, others: &[LeaseRow], what: &str, in
     Refusal { rule, reason, ws: Some(co.ws.row.id.clone()), repo: Some(shown) }
 }
 
-/// Paths under `dir` (absolute) that `rels` name, as root-relative keys.
+/// Paths under `dir` (absolute) that `words` name, as root-relative keys.
 fn pathspec_keys(co: &Checkout, base: &str, words: &[String]) -> Vec<(String, bool)> {
-    let ci = co.ws.ci(&co.root);
+    let root_ci = co.ws.ci(&co.root);
     let root_path = co.ws.root(&co.root).map(|r| r.path.clone()).unwrap_or_default();
     words
         .iter()
         .filter(|w| !w.is_empty())
         .map(|w| {
-            let w = w.strip_prefix(":(top)").or_else(|| w.strip_prefix(":/")).map(|r| (r, true)).unwrap_or((w, false));
-            let abs = if w.1 { shell::join_dir(&fsys::to_str(&co.abs), w.0) } else { shell::join_dir(base, w.0) };
-            let is_dir = w.0.ends_with('/') || w.0 == "." || Path::new(&abs).is_dir();
+            let ps = guard::parse_pathspec(w);
+            let rel_input = ps.path.as_str();
+            let abs = if ps.top {
+                real_dir(&shell::join_dir(&fsys::to_str(&co.abs), rel_input))
+            } else {
+                real_dir(&shell::join_dir(base, rel_input))
+            };
+            let is_dir = ps.is_dir_glob
+                || rel_input.is_empty()
+                || rel_input.ends_with('/')
+                || rel_input == "."
+                || Path::new(&abs).is_dir();
+            let ci = root_ci || ps.icase;
             (relpath::key(&abspath::relative(&root_path, &abs), ci), is_dir)
         })
         .collect()
@@ -156,44 +183,45 @@ fn path_list(env: &Env, co: &Checkout, ls: &[&LeaseRow]) -> String {
     out.join("\n")
 }
 
-/// A directory from the command line with its symlinks resolved, the way
-/// workspace roots are stored (leases.md section 3): `cd /tmp/ws` is
-/// `/private/tmp/ws` on macOS.
+/// A directory or path from the command line with symlinks (including leaf
+/// symlinks) resolved, matching stored workspace roots (leases.md section 3).
 pub fn real_dir(d: &str) -> String {
-    fsys::to_str(&fsys::normalize(Path::new(d)))
+    fsys::to_str(&fsys::resolve_symlinks(&fsys::absolute(Path::new("/"), Path::new(d))))
 }
 
 /// The guard for one Bash command (harness.md section 5.1). `None` lets it run.
 pub fn check(env: &Env, sid: &str, command: &str, cwd: &str) -> R<Option<Refusal>> {
     let home = tcas_sys::home::user_home().map(|h| fsys::to_str(&h));
     let parsed = shell::parse(command, cwd, home.as_deref());
-    if let Some(r) = protected(env, &parsed) {
+    if let Some(r) = protected(env, &parsed, home.as_deref()) {
         return Ok(Some(r));
     }
-    let on = |dir: &str| checkout_of(env, dir).is_none_or(|c| c.ws.cfg.bash.git_guard);
+    let ws_guard_on = |dir: &str| -> bool {
+        if let Some(co) = checkout_of(env, dir) {
+            return co.ws.cfg.bash.git_guard;
+        }
+        env.world.root_of(dir).is_none_or(|(ws, _)| ws.cfg.bash.git_guard)
+    };
     for s in &parsed.commands {
-        // `eval "$x"`, `sh -c "$CMD"`: it may be git, and nothing about it can
-        // be checked (harness.md section 5.1, "识别不了的时候").
-        if guard::dynamic_script(s) {
+        if let Some(var) = guard::touches_session_env(s) {
             let dir = real_dir(&s.dir);
-            if on(&dir)
-                && let Some(co) = checkout_of(env, &dir)
-            {
-                let others = others_in(env, &co, sid)?;
-                if !others.is_empty() {
-                    return Ok(Some(refuse(
-                        "dynamic",
-                        &co,
-                        &others,
-                        "A command run by eval or sh -c whose text is computed",
-                        "Write it out explicitly (no variables, $(…), xargs or eval), so it can be checked.",
-                    )));
-                }
-            }
-            continue;
+            let co = checkout_of(env, &dir);
+            let ws = co
+                .as_ref()
+                .map(|c| c.ws.row.id.clone())
+                .or_else(|| env.world.root_of(&dir).map(|(w, _)| w.row.id.clone()));
+            return Ok(Some(Refusal {
+                rule: "session_env",
+                reason: format!(
+                    "tcas: {var} identifies the active coding session and may not be set, changed or cleared in Bash."
+                ),
+                ws,
+                repo: co.as_ref().map(Checkout::shown),
+            }));
         }
         if guard::sets_tcas_allow(s) {
-            let co = checkout_of(env, &s.dir);
+            let dir = real_dir(&s.dir);
+            let co = checkout_of(env, &dir);
             return Ok(Some(Refusal {
                 rule: "tcas_allow",
                 reason: "tcas: TCAS_ALLOW is for the user, to let one of their own git commands through. A session \
@@ -203,9 +231,80 @@ pub fn check(env: &Env, sid: &str, command: &str, cwd: &str) -> R<Option<Refusal
                 repo: co.as_ref().map(Checkout::shown),
             }));
         }
+        if guard::sets_git_config_env(s) {
+            let dir = real_dir(&s.dir);
+            let co = checkout_of(env, &dir);
+            let ws_hit = co
+                .as_ref()
+                .map(|c| c.ws)
+                .or_else(|| env.world.root_of(&dir).map(|(w, _)| w))
+                .or_else(|| (!s.dir_known).then(|| env.world.by_cwd(&env.cwd)).flatten());
+            if let Some(ws) = ws_hit
+                && ws.cfg.bash.git_guard
+            {
+                return Ok(Some(Refusal {
+                    rule: "git_config",
+                    reason: "tcas: GIT_CONFIG* environment variables are refused here because they can bypass or \
+                             override tcas's git hooks. Run plain git commands instead."
+                        .into(),
+                    ws: Some(ws.row.id.clone()),
+                    repo: co.as_ref().map(Checkout::shown),
+                }));
+            }
+        }
+        // Computed command heads, `eval "$x"`, `sh -c "$CMD"`, `env -S "$CMD"`,
+        // or shell stdin/process-substitution scripts may invoke git and cannot
+        // be statically inspected.
+        if guard::dynamic_script(s) {
+            let dir = real_dir(&s.dir);
+            if ws_guard_on(&dir) {
+                if let Some(co) = checkout_of(env, &dir) {
+                    let others = others_in(env, &co, sid)?;
+                    if !others.is_empty() {
+                        return Ok(Some(refuse(
+                            "dynamic",
+                            &co,
+                            &others,
+                            "A command whose program or script text is computed",
+                            "Write it out explicitly (no variables, $(…), xargs, stdin scripts or eval), so it can be checked.",
+                        )));
+                    }
+                } else {
+                    let ws_opt = env
+                        .world
+                        .root_of(&dir)
+                        .map(|(w, _)| w)
+                        .or_else(|| (!s.dir_known).then(|| env.world.by_cwd(&env.cwd)).flatten());
+                    if let Some(ws) = ws_opt
+                        && ws.cfg.bash.git_guard
+                    {
+                        let others: Vec<LeaseRow> = store::leases_ws(env.c, &ws.row.id)?
+                            .into_iter()
+                            .filter(|l| l.session != sid)
+                            .collect();
+                        if !others.is_empty() {
+                            return Ok(Some(Refusal {
+                                rule: "dynamic",
+                                reason: format!(
+                                    "tcas: A command whose program or script text is computed is refused in workspace \
+                                     \"{}\": other sessions hold leases there ({}).\nWrite it out explicitly (no \
+                                     variables, $(…), xargs, stdin scripts or eval), so it can be checked.",
+                                    ws.row.name,
+                                    holders(&others)
+                                ),
+                                ws: Some(ws.row.id.clone()),
+                                repo: None,
+                            }));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         let Some(mut call) = guard::git_call(s) else { continue };
         call.dir = real_dir(&call.dir);
-        if !on(&call.work_dir()) {
+        let work_dir = real_dir(&call.work_dir());
+        if !ws_guard_on(&work_dir) {
             continue;
         }
         if let Some(r) = check_git(env, sid, &call)? {
@@ -217,67 +316,130 @@ pub fn check(env: &Env, sid: &str, command: &str, cwd: &str) -> R<Option<Refusal
 
 /// Arguments or redirect targets naming tcas's home or a workspace's
 /// `.tcas.toml` (harness.md section 5.1): refused whoever else is there.
-fn protected(env: &Env, p: &Parsed) -> Option<Refusal> {
+fn protected(env: &Env, p: &Parsed, user_home: Option<&str>) -> Option<Refusal> {
     let home = &env.d.home.dir;
-    let homes: Vec<String> = [fsys::to_str(home), fsys::to_str(&std::fs::canonicalize(home).unwrap_or_else(|_| home.clone()))]
-        .into_iter()
-        .collect();
-    for s in &p.commands {
-        let words: Vec<&str> = if guard::is_read_only(s) { vec![] } else { s.words.iter().skip(1).map(|w| w.text()).collect() };
-        for w in words.into_iter().chain(s.redirects.iter().map(|w| w.text())) {
-            let w = w.split_once('=').map(|(_, v)| v).filter(|_| w.starts_with('-')).unwrap_or(w);
-            if w.is_empty() || w.starts_with('-') && !w.contains('/') {
-                continue;
-            }
-            let abs = real_dir(&shell::join_dir(&s.dir, w));
-            if homes.iter().any(|h| abspath::contains(h, &abs, fsys::case_insensitive(home))) {
-                let v = Viewer::new(&env.cwd, env.now);
-                return Some(Refusal {
-                    rule: "config",
-                    reason: crate::text::config_file(&v.tilde(&abs), "part of tcas's own configuration and data"),
-                    ws: None,
-                    repo: None,
-                });
-            }
-            if let Some((ws, root)) = env.world.root_of(&abs) {
-                let name = shell::basename(&abs);
-                let is = if root.ci { name.eq_ignore_ascii_case(".tcas.toml") } else { name == ".tcas.toml" };
-                if is {
-                    let v = Viewer::new(&env.cwd, env.now);
-                    let co = Path::new(&abs).parent().and_then(|d| checkout_of(env, &fsys::to_str(d)));
-                    return Some(Refusal {
-                        rule: "config",
-                        reason: crate::text::config_file(&v.path(&abs, false), "tcas's configuration for this workspace"),
-                        ws: Some(ws.row.id.clone()),
-                        repo: co.as_ref().map(Checkout::shown),
-                    });
-                }
-            }
+    let home_real = std::fs::canonicalize(home).unwrap_or_else(|_| home.clone());
+    let home_ci = fsys::case_insensitive(if home_real.exists() { &home_real } else { home });
+    let home_s = fsys::to_str(home);
+    let home_real_s = fsys::to_str(&home_real);
+    let home_paths = [(home_s.as_str(), home_ci), (home_real_s.as_str(), home_ci)];
+
+    let mut root_meta: Vec<(&Ws, String, bool)> = Vec::new();
+    for ws in &env.world.wss {
+        for r in &ws.roots {
+            root_meta.push((ws, r.path.clone(), r.ci));
         }
     }
-    None
+    let root_refs: Vec<(&str, bool)> = root_meta.iter().map(|(_, path, ci)| (path.as_str(), *ci)).collect();
+
+    let hit = protect::check_parsed(p, user_home, real_dir, &home_paths, &root_refs)?;
+    let v = Viewer::new(&env.cwd, env.now);
+    match hit {
+        ProtectedHit::Home { path } => Some(Refusal {
+            rule: "config",
+            reason: crate::text::config_file(&v.tilde(&path), "part of tcas's own configuration and data"),
+            ws: None,
+            repo: None,
+        }),
+        ProtectedHit::WorkspaceConfig { path, root_idx } => {
+            let (ws, _, _) = root_meta[root_idx];
+            let co = Path::new(&path).parent().and_then(|d| checkout_of(env, &fsys::to_str(d)));
+            Some(Refusal {
+                rule: "config",
+                reason: crate::text::config_file(&v.path(&path, false), "tcas's configuration for this workspace"),
+                ws: Some(ws.row.id.clone()),
+                repo: co.as_ref().map(Checkout::shown),
+            })
+        }
+    }
 }
 
 const TELL_USER: &str = "If it needs doing, tell the user.";
+
+fn hook_config_refusal(ws_id: Option<String>, repo: Option<String>) -> Refusal {
+    Refusal {
+        rule: "git_config",
+        reason: format!(
+            "tcas: overriding or modifying git hook configuration (core.hooksPath, hook.*, include.path or dynamic -c) \
+             is refused in a managed workspace. {TELL_USER}"
+        ),
+        ws: ws_id,
+        repo,
+    }
+}
 
 fn check_git(env: &Env, sid: &str, call: &GitCall) -> R<Option<Refusal>> {
     // The checkout it acts on. `--git-dir`/`--work-tree` written out name it;
     // a computed one is a dynamic command.
     let dir = real_dir(&call.work_dir());
-    let Some(co) = checkout_of(env, &dir) else { return Ok(None) };
+    let co_opt = checkout_of(env, &dir);
+    if guard::overrides_git_hooks(call) || matches!(guard::classify(call), Action::HookConfig) {
+        let ws_id = co_opt
+            .as_ref()
+            .map(|c| c.ws.row.id.clone())
+            .or_else(|| env.world.root_of(&dir).map(|(w, _)| w.row.id.clone()))
+            .or_else(|| (!call.dir_known).then(|| env.world.by_cwd(&env.cwd).map(|w| w.row.id.clone())).flatten());
+        if ws_id.is_some() {
+            return Ok(Some(hook_config_refusal(ws_id, co_opt.as_ref().map(Checkout::shown))));
+        }
+    }
+    let Some(co) = co_opt else {
+        if !call.dir_known
+            && let Some(ws) = env.world.by_cwd(&env.cwd)
+            && ws.cfg.bash.git_guard
+        {
+            let others: Vec<LeaseRow> = store::leases_ws(env.c, &ws.row.id)?
+                .into_iter()
+                .filter(|l| l.session != sid)
+                .collect();
+            if !others.is_empty() {
+                return Ok(Some(Refusal {
+                    rule: "dynamic",
+                    reason: format!(
+                        "tcas: A git command whose directory is computed is refused in workspace \"{}\": other \
+                         sessions hold leases there ({}).\nWrite it out explicitly, so it can be checked.",
+                        ws.row.name,
+                        holders(&others)
+                    ),
+                    ws: Some(ws.row.id.clone()),
+                    repo: None,
+                }));
+            }
+        }
+        return Ok(None);
+    };
     let others = others_in(env, &co, sid)?;
     if others.is_empty() {
-        // Worktree removal is judged by its target, which may be elsewhere.
-        if let Action::WorktreeRemove(t) | Action::WorktreeMove(t) = guard::classify(call) {
-            return worktree_target(env, sid, &t, call);
+        match guard::classify(call) {
+            Action::WorktreeRemove(t) | Action::WorktreeMove(t) => return worktree_target(env, sid, &t, call),
+            Action::Submodule(k) => {
+                let nested = others_under(env, &co, sid)?;
+                if !nested.is_empty() {
+                    return Ok(Some(refuse(
+                        "submodule",
+                        &co,
+                        &nested,
+                        &format!("git submodule {k}"),
+                        &format!("It rewrites files in the submodules. {TELL_USER}"),
+                    )));
+                }
+            }
+            _ => {}
         }
         return Ok(None);
     }
     let mut call = call.clone();
     for _ in 0..8 {
-        let action = if !call.dir_known { Action::Dynamic } else { guard::classify(&call) };
+        let action = if call.hook_config_override {
+            Action::HookConfig
+        } else if !call.dir_known {
+            Action::Dynamic
+        } else {
+            guard::classify(&call)
+        };
         let r = match action {
             Action::Allow => None,
+            Action::HookConfig => Some(hook_config_refusal(Some(co.ws.row.id.clone()), Some(co.shown()))),
             Action::AddAll => Some(refuse(
                 "add_all",
                 &co,
@@ -287,18 +449,28 @@ fn check_git(env: &Env, sid: &str, call: &GitCall) -> R<Option<Refusal>> {
             )),
             Action::AddPaths(ps) => {
                 let keys = pathspec_keys(&co, &call.dir, &ps);
-                let dirs: Vec<(String, bool)> = keys.into_iter().filter(|k| k.1).collect();
-                let files: Vec<LeaseRow> = others.iter().filter(|l| !l.is_prefix).cloned().collect();
-                let hit: Vec<&LeaseRow> = overlapping(&files, &dirs);
-                let dirty = engine::dirty_of(env, co.ws, &hit);
-                let hit: Vec<&LeaseRow> =
-                    hit.into_iter().filter(|l| dirty.contains(&(l.root.clone(), l.path_key.clone()))).collect();
+                let cand: Vec<&LeaseRow> = overlapping(&others, &keys);
+                let non_prefix: Vec<&LeaseRow> = cand.iter().copied().filter(|l| !l.is_prefix).collect();
+                let dirty = engine::dirty_of(env, co.ws, &non_prefix);
+                let hit: Vec<&LeaseRow> = cand
+                    .into_iter()
+                    .filter(|l| {
+                        // A directory lease held by another session is always protected;
+                        // a specific file path named in `git add <file>` is protected if leased;
+                        // a directory `git add <dir>/` is blocked when a file lease under it is dirty.
+                        if l.is_prefix {
+                            return true;
+                        }
+                        let named_directly = keys.iter().any(|(k, is_dir)| !*is_dir && lease::covers(&l.path_key, l.is_prefix, k, false));
+                        named_directly || dirty.contains(&(l.root.clone(), l.path_key.clone()))
+                    })
+                    .collect();
                 (!hit.is_empty()).then(|| {
                     let shown = co.shown();
                     Refusal {
                         rule: "add_dir",
                         reason: format!(
-                            "tcas: git add of a directory is refused in {shown}: it holds files other sessions are changing:\n{}\n\
+                            "tcas: git add of these paths is refused in {shown}: they overlap paths other sessions hold:\n{}\n\
                              Add only the files you changed:  git add <path>…   or commit them with:  tcas commit -m \"…\"",
                             path_list(env, &co, &hit)
                         ),
@@ -349,7 +521,27 @@ fn check_git(env: &Env, sid: &str, call: &GitCall) -> R<Option<Refusal>> {
                     }
                 })
             }
-            Action::CommitPaths(_) => None,
+            Action::CommitPaths(ps) => {
+                let keys = pathspec_keys(&co, &call.dir, &ps);
+                let mine = store::leases_session(env.c, sid)?;
+                let outside_mine = keys.iter().any(|(k, is_dir)| {
+                    !mine.iter().any(|l| l.workspace == co.ws.row.id && l.root == co.root && lease::covers(&l.path_key, l.is_prefix, k, *is_dir))
+                });
+                let hit = overlapping(&others, &keys);
+                (outside_mine || !hit.is_empty()).then(|| {
+                    let shown = co.shown();
+                    Refusal {
+                        rule: "commit_paths",
+                        reason: format!(
+                            "tcas: git commit of these paths is refused in {shown}: they cover files that are not under \
+                             this session's leases{}.\nCommit only your own files:  tcas commit -m \"…\"",
+                            if hit.is_empty() { String::new() } else { format!(":\n{}", path_list(env, &co, &hit)) }
+                        ),
+                        ws: Some(co.ws.row.id.clone()),
+                        repo: Some(shown),
+                    }
+                })
+            }
             Action::StashSave => Some(refuse(
                 "stash",
                 &co,
@@ -371,13 +563,34 @@ fn check_git(env: &Env, sid: &str, call: &GitCall) -> R<Option<Refusal>> {
                     !mine.iter().any(|l| l.workspace == co.ws.row.id && l.root == co.root && lease::covers(&l.path_key, l.is_prefix, k, *is_dir))
                 });
                 let hit = overlapping(&others, &keys);
-                outside_mine.then(|| {
+                (outside_mine || !hit.is_empty()).then(|| {
                     let shown = co.shown();
                     Refusal {
                         rule: "restore",
                         reason: format!(
                             "tcas: restoring these paths is refused in {shown}: they cover files that are not under this \
                              session's leases{}.\nRestore only paths you hold:  git restore <path>…",
+                            if hit.is_empty() { String::new() } else { format!(":\n{}", path_list(env, &co, &hit)) }
+                        ),
+                        ws: Some(co.ws.row.id.clone()),
+                        repo: Some(shown),
+                    }
+                })
+            }
+            Action::TouchPaths { sub, paths } => {
+                let keys = pathspec_keys(&co, &call.dir, &paths);
+                let mine = store::leases_session(env.c, sid)?;
+                let outside_mine = keys.iter().any(|(k, is_dir)| {
+                    !mine.iter().any(|l| l.workspace == co.ws.row.id && l.root == co.root && lease::covers(&l.path_key, l.is_prefix, k, *is_dir))
+                });
+                let hit = overlapping(&others, &keys);
+                (outside_mine || !hit.is_empty()).then(|| {
+                    let shown = co.shown();
+                    Refusal {
+                        rule: "modify_paths",
+                        reason: format!(
+                            "tcas: git {sub} on these paths is refused in {shown}: they cover files that are not under \
+                             this session's leases{}.\nAcquire leases on the paths first:  tcas lease acquire <path>…",
                             if hit.is_empty() { String::new() } else { format!(":\n{}", path_list(env, &co, &hit)) }
                         ),
                         ws: Some(co.ws.row.id.clone()),

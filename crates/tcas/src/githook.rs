@@ -99,15 +99,28 @@ pub fn run(name: &str, args: &[String]) -> i32 {
 
     let mut c = Client::from_env();
     c.cwd = cwd;
-    let answer = (|| -> Result<GitHookAnswer, String> {
-        let mut s = c.ensure(Duration::from_secs(2))?;
+    let blocking_hook = matches!(hook.as_str(), "pre-commit" | "pre-rebase" | "stash");
+    let in_session = c.session.is_some()
+        || std::env::var_os("CLAUDECODE").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("ANTIGRAVITY_AGENT").is_some_and(|v| !v.is_empty());
+
+    enum HookFail {
+        Unreachable(String),
+        Rejected(String),
+    }
+
+    let answer = (|| -> Result<GitHookAnswer, HookFail> {
+        let mut s = c.ensure(Duration::from_secs(2)).map_err(HookFail::Unreachable)?;
         s.set_read_timeout(Some(Duration::from_secs(30))).ok();
-        Client::send(&mut s, &c.request("git.hook", json!(a)))?;
-        let r = Client::receive(&s)?.ok_or("tcasd closed the connection without answering")?;
+        Client::send(&mut s, &c.request("git.hook", json!(a))).map_err(HookFail::Unreachable)?;
+        let r = Client::receive(&s)
+            .map_err(HookFail::Unreachable)?
+            .ok_or_else(|| HookFail::Unreachable("tcasd closed the connection without answering".into()))?;
         if !r.ok {
-            return Err(r.error.map(|e| e.message).unwrap_or_else(|| "tcasd gave no reason".into()));
+            let msg = r.error.map(|e| e.message).unwrap_or_else(|| "tcasd gave no reason".into());
+            return Err(HookFail::Rejected(msg));
         }
-        serde_json::from_value(r.result.unwrap_or_default()).map_err(|e| e.to_string())
+        serde_json::from_value(r.result.unwrap_or_default()).map_err(|e| HookFail::Unreachable(e.to_string()))
     })();
     match answer {
         Ok(ans) => {
@@ -116,9 +129,23 @@ pub fn run(name: &str, args: &[String]) -> i32 {
             }
             if ans.allow { 0 } else { 1 }
         }
-        Err(e) => {
-            eprintln!("tcas: warning: {name} hook not checked ({e}).");
-            0
+        Err(HookFail::Rejected(msg)) => {
+            if blocking_hook {
+                eprintln!("tcas: {name} refused: {msg}");
+                1
+            } else {
+                eprintln!("tcas: warning: {name} hook not checked ({msg}).");
+                0
+            }
+        }
+        Err(HookFail::Unreachable(e)) => {
+            if blocking_hook && in_session {
+                eprintln!("tcas: {name} refused because tcasd is not available ({e}).");
+                1
+            } else {
+                eprintln!("tcas: warning: {name} hook not checked ({e}).");
+                0
+            }
         }
     }
 }

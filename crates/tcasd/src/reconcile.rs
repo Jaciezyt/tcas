@@ -220,8 +220,12 @@ fn resnap(git: &Git, before: &[RepoSnap]) -> Vec<RepoSnap> {
 /// session holds leases.
 fn targets(env: &Env, sid: &str, command: &str) -> R<BTreeSet<String>> {
     let cwd = fsys::to_str(&env.cwd);
+    let cwd_exempt = exempt::find(&env.g.exempt, &cwd).is_some()
+        || env.world.root_of(&cwd).is_some_and(|(ws, _)| exempt::find(&ws.exempt, &cwd).is_some());
     let mut ids = BTreeSet::new();
-    if let Some(ws) = env.world.by_cwd(&env.cwd) {
+    if !cwd_exempt
+        && let Some(ws) = env.world.by_cwd(&env.cwd)
+    {
         ids.insert(ws.row.id.clone());
     }
     let home = tcas_sys::home::user_home().map(|h| fsys::to_str(&h));
@@ -232,7 +236,12 @@ fn targets(env: &Env, sid: &str, command: &str) -> R<BTreeSet<String>> {
             dirs.push((c.work_dir(), c.dir_known));
         }
         for (d, known) in dirs {
-            if known && let Some((ws, _)) = env.world.root_of(&crate::bashguard::real_dir(&d)) {
+            let rd = crate::bashguard::real_dir(&d);
+            if known
+                && exempt::find(&env.g.exempt, &rd).is_none()
+                && let Some((ws, _)) = env.world.root_of(&rd)
+                && exempt::find(&ws.exempt, &rd).is_none()
+            {
                 ids.insert(ws.row.id.clone());
             }
         }
@@ -280,12 +289,6 @@ fn last_branch(env: &Env, ws: &str, root: &str, dir: &str) -> R<Option<String>> 
 
 /// Opens a window for a Bash call (`PreToolUse`, after the guard).
 pub fn open(env: &mut Env, sid: &str, agent: Option<&str>, call_id: &str, command: &str) -> R<()> {
-    let cwd = fsys::to_str(&env.cwd);
-    if exempt::find(&env.g.exempt, &cwd).is_some()
-        || env.world.root_of(&cwd).is_some_and(|(ws, _)| exempt::find(&ws.exempt, &cwd).is_some())
-    {
-        return Ok(());
-    }
     let ids = targets(env, sid, command)?;
     if ids.is_empty() {
         return Ok(());
@@ -338,6 +341,7 @@ pub fn close(env: &Env, sid: &str, call_id: &str, rep: &mut Reported) -> R<Vec<S
             .open
             .remove(&(sid.to_string(), call_id.to_string()))
             .or_else(|| windows.open.remove(&(sid.to_string(), format!("bg:{call_id}"))))
+            .or_else(|| windows.open.remove(&(sid.to_string(), format!("bg:daemon:{call_id}"))))
     };
     let Some(w) = w else { return Ok(vec![]) };
     let after = resnap(&env.d.git, &w.repos);
@@ -394,9 +398,12 @@ pub fn roll_background(env: &Env, sid: &str, rep: &mut Reported) -> R<Vec<String
 }
 
 /// Closes the background windows whose commands are no longer running
-/// (`Stop`; `running` is `None` when the harness does not say).
+/// (`Stop`; `running` is `None` when the harness does not say, keeping all
+/// background windows open). Daemon windows (`daemon:<call_id>`) stay open
+/// across `Stop` until their own `PostToolUse` or session end.
 pub fn close_background(env: &Env, sid: &str, running: Option<&[String]>, rep: &mut Reported) -> R<Vec<String>> {
-    let still = |id: &str| running.is_some_and(|r| r.iter().any(|x| x == id));
+    let Some(running) = running else { return Ok(vec![]) };
+    let still = |id: &str| id.starts_with("daemon:") || running.iter().any(|x| x == id);
     let keys = env.d.windows().bg_keys(sid);
     let mut texts = Vec::new();
     for k in keys {

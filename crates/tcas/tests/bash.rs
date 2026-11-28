@@ -600,9 +600,13 @@ fn left_behind_files() {
     a.end("prompt_input_exit");
     assert_eq!(leases(&t)[0].3, "orphaned");
 
-    let r = b.bash("git commit -q -m x -- a.txt");
-    assert_ne!(r.code(), 0);
-    assert!(r.output().contains("commit refused"), "{}", r.output());
+    // Both PreToolUse bashguard AND git's pre-commit hook (if invoked via a script)
+    // refuse another session's commit on an orphaned file.
+    let guard_r = b.bash("git commit -q -m x -- a.txt");
+    assert!(guard_r.denied(), "{}", guard_r.reason());
+    let hook_r = b.sh("git commit -q -m x -- a.txt");
+    assert_ne!(hook_r.code, 0);
+    assert!(hook_r.err.contains("commit refused"), "{}", hook_r.err);
     let r = user_git(&app, &["commit", "-q", "-m", "x", "--", "a.txt"], &[]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(r.err.contains("left by sessions that have ended") && r.err.contains("claude:aaaa…"), "{}", r.err);

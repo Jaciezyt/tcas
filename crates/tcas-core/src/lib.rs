@@ -9,6 +9,7 @@ pub mod guard;
 pub mod human;
 pub mod lease;
 pub mod pathfmt;
+pub mod protect;
 pub mod proto;
 pub mod relpath;
 pub mod shell;

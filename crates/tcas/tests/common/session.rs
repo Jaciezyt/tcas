@@ -17,11 +17,13 @@ pub struct S<'a> {
     pub id: String,
     pub cwd: PathBuf,
     pub proc: Child,
+    pub runner: HarnessRunner,
     pub calls: std::cell::Cell<u32>,
 }
 
 impl Drop for S<'_> {
     fn drop(&mut self) {
+        self.runner.close_stdin();
         let _ = self.proc.kill();
         let _ = self.proc.wait();
     }
@@ -58,8 +60,8 @@ impl<'a> S<'a> {
     }
 
     pub fn at(t: &'a T, id: &str, cwd: &Path) -> S<'a> {
-        let proc = Command::new("sleep").arg("600").stdin(Stdio::null()).spawn().unwrap();
-        S { t, id: id.into(), cwd: cwd.to_path_buf(), proc, calls: 0.into() }
+        let (proc, runner) = spawn_harness_proc(&t.root);
+        S { t, id: id.into(), cwd: cwd.to_path_buf(), proc, runner, calls: 0.into() }
     }
 
     pub fn sid(&self) -> String {
@@ -173,14 +175,14 @@ impl<'a> S<'a> {
 
     /// A background Bash call: PreToolUse, the command started, and
     /// PostToolUse with its task ID. The command runs on.
-    pub fn bash_bg(&self, command: &str, task: &str) -> (Out, Option<Child>) {
+    pub fn bash_bg(&self, command: &str, task: &str) -> (Out, Option<BgChild>) {
         let id = self.call_id();
         let input = json!({ "command": command, "description": "test", "run_in_background": true });
         let pre = self.hook(json!({ "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": input, "tool_use_id": id }));
         if pre.denied() {
             return (pre, None);
         }
-        let child = self.sh_cmd(command).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let child = self.spawn_sh(command);
         let post = self.hook(json!({
             "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": id, "tool_input": input,
             "tool_response": { "backgroundTaskId": task, "stdout": "", "stderr": "", "interrupted": false }
@@ -194,34 +196,34 @@ impl<'a> S<'a> {
         self.hook(json!({ "hook_event_name": "Stop", "stop_hook_active": false, "background_tasks": tasks }))
     }
 
-    fn sh_cmd(&self, command: &str) -> Command {
-        let mut c = Command::new("sh");
-        c.args(["-c", command])
-            .current_dir(&self.cwd)
-            .env("TCAS_HOME", &self.t.home)
-            .env("TCAS_SESSION", self.sid())
-            .env("PATH", path_with_tcas())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.com")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.com")
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-            .env_remove("ANTIGRAVITY_AGENT")
-            .env_remove("TCAS_ALLOW")
-            .stdin(Stdio::null());
-        c
+    fn spawn_sh(&self, command: &str) -> BgChild {
+        let home_s = self.t.home.to_string_lossy().into_owned();
+        let sid = self.sid();
+        let path_s = path_with_tcas();
+        let env_set = [
+            ("TCAS_HOME", home_s.as_str()),
+            ("TCAS_SESSION", sid.as_str()),
+            ("PATH", path_s.as_str()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_AUTHOR_NAME", "t"),
+            ("GIT_AUTHOR_EMAIL", "t@example.com"),
+            ("GIT_COMMITTER_NAME", "t"),
+            ("GIT_COMMITTER_EMAIL", "t@example.com"),
+        ];
+        let env_unset = ["CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_AGENT", "TCAS_ALLOW"];
+        self.runner.spawn_job(&JobSpec {
+            cwd: &self.cwd,
+            prog: "sh",
+            args: &["-c", command],
+            env_set: &env_set,
+            env_unset: &env_unset,
+            stdin_bytes: b"",
+        })
     }
 
     /// Runs a command as this session's Bash tool would, without hooks.
     pub fn sh(&self, command: &str) -> Run {
-        let o = self.sh_cmd(command).output().unwrap();
-        Run {
-            code: o.status.code().unwrap_or(-1),
-            out: String::from_utf8_lossy(&o.stdout).into_owned(),
-            err: String::from_utf8_lossy(&o.stderr).into_owned(),
-        }
+        self.spawn_sh(command).finish_with_timeout(Duration::from_secs(30))
     }
 
     /// Any tool finishing: where notices are delivered.
@@ -251,20 +253,38 @@ impl<'a> S<'a> {
 
     /// `tcas …` run by this session from its Bash tool.
     pub fn tcas(&self, args: &[&str]) -> Run {
-        let mut c = self.t.cmd(Some(&self.sid()), args);
-        c.current_dir(&self.cwd);
-        let o = c.stdin(Stdio::null()).output().unwrap();
-        Run {
-            code: o.status.code().unwrap_or(-1),
-            out: String::from_utf8_lossy(&o.stdout).into_owned(),
-            err: String::from_utf8_lossy(&o.stderr).into_owned(),
-        }
+        self.tcas_env(args, &[])
     }
 
-    pub fn spawn_tcas(&self, args: &[&str]) -> Child {
-        let mut c = self.t.cmd(Some(&self.sid()), args);
-        c.current_dir(&self.cwd);
-        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    pub fn tcas_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Run {
+        let home_s = self.t.home.to_string_lossy().into_owned();
+        let sid = self.sid();
+        let mut env_set: Vec<(&str, &str)> = vec![("TCAS_HOME", home_s.as_str()), ("TCAS_SESSION", sid.as_str())];
+        env_set.extend_from_slice(extra_env);
+        let env_unset = ["CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_AGENT"];
+        self.runner.run_job(&JobSpec {
+            cwd: &self.cwd,
+            prog: TCAS,
+            args,
+            env_set: &env_set,
+            env_unset: &env_unset,
+            stdin_bytes: b"",
+        })
+    }
+
+    pub fn spawn_tcas(&self, args: &[&str]) -> BgChild {
+        let home_s = self.t.home.to_string_lossy().into_owned();
+        let sid = self.sid();
+        let env_set = [("TCAS_HOME", home_s.as_str()), ("TCAS_SESSION", sid.as_str())];
+        let env_unset = ["CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_AGENT"];
+        self.runner.spawn_job(&JobSpec {
+            cwd: &self.cwd,
+            prog: TCAS,
+            args,
+            env_set: &env_set,
+            env_unset: &env_unset,
+            stdin_bytes: b"",
+        })
     }
 }
 

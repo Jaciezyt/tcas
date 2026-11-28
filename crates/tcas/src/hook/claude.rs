@@ -4,13 +4,15 @@
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tcas_core::guard;
-use tcas_core::proto::{HookRequest, HookResponse, HookTool};
-use tcas_core::shell;
+use tcas_core::proto::{HookRequest, HookTool};
 
-use super::{Local, abs, approved, bash_dirs, contact, harness_pid, protected_in, unavailable};
+use super::{
+    Local, PreBashDecision, PreBashParams, abs, check_pre_bash, contact, denial_text, harness_pid,
+    unavailable,
+};
 
 const EDIT_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit", "MultiEdit"];
+const BG_HOW: &str = "Bash tool, run_in_background";
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str).filter(|x| !x.is_empty())
@@ -53,40 +55,30 @@ fn decision(decision: &str, reason: &str, updated: Option<Value>) {
     print(json!({ "hookSpecificOutput": o }));
 }
 
-/// The denial as the model reads it: tcasd's reason, then how to wait with
-/// Claude Code's background commands (harness.md section 4).
-fn denial_text(r: &HookResponse) -> String {
-    let mut t = r.reason.clone().unwrap_or_else(|| "tcas: refused.".into());
-    if let Some(w) = &r.wait_command {
-        let (it, file) = if r.wait_many { ("them", "these files") } else { ("it", "this file") };
-        if r.needs_user {
-            t.push_str(&format!(
-                "\nTo be told when {it} {} free, run this as a background command (Bash tool, run_in_background):\n  \
-                 {w}\nIt returns only after the user has dealt with {it}.",
-                if r.wait_many { "are" } else { "is" }
-            ));
-        } else {
-            t.push_str(&format!(
-                "\nTo wait for {it}, run this as a background command (Bash tool, run_in_background):\n  {w}\nThen \
-                 keep working on something that does not depend on {file}, or end your turn. You will\nbe told when \
-                 the lease is yours. Otherwise tell the user."
-            ));
-        }
-    }
-    t
-}
-
 pub fn run(input: &str) -> i32 {
     let started = Instant::now();
+    let local = Local::load();
     let v: Value = match serde_json::from_str(input) {
         Ok(v) => v,
         Err(e) => {
+            if input.contains("\"PreToolUse\"") && local.has_workspaces() {
+                decision(
+                    "deny",
+                    &format!("tcas: could not parse PreToolUse hook input ({e}); refusing tool call to stay safe."),
+                    None,
+                );
+                return 0;
+            }
             eprintln!("tcas hook claude: the input is not JSON: {e}");
             return 1;
         }
     };
     let event = s(&v, "hook_event_name").unwrap_or("").to_string();
     let Some(session) = s(&v, "session_id").map(str::to_string) else {
+        if event == "PreToolUse" && local.has_workspaces() {
+            decision("deny", "tcas: PreToolUse hook input has no session_id; refusing tool call.", None);
+            return 0;
+        }
         eprintln!("tcas hook claude: no session_id in the input");
         return 1;
     };
@@ -94,11 +86,19 @@ pub fn run(input: &str) -> i32 {
     let cwd_raw = s(&v, "cwd").map(str::to_string).unwrap_or_else(|| {
         std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into())
     });
-    let cwd = std::fs::canonicalize(&cwd_raw).map(|p| p.to_string_lossy().into_owned()).unwrap_or(cwd_raw);
+    let cwd = abs("/", &cwd_raw);
     let tool_name = s(&v, "tool_name").unwrap_or("").to_string();
-    let deadline = started + Duration::from_secs(configured_timeout(&event, &tool_name)).saturating_sub(Duration::from_secs(1));
-    let local = Local::load();
+    let deadline =
+        started + Duration::from_secs(configured_timeout(&event, &tool_name)).saturating_sub(Duration::from_secs(1));
     let (pid, pid_started_at) = harness_pid();
+    let known = local.marked(&sid) || local.managed(&cwd);
+    let workspace_dirs = if event == "SessionStart"
+        || matches!(event.as_str(), "PreToolUse" | "PostToolUse" | "PostToolUseFailure") && local.managed(&cwd)
+    {
+        startup_workspace_dirs(&v, pid, &cwd)
+    } else {
+        Vec::new()
+    };
     let base = HookRequest {
         harness: "claude".into(),
         event: String::new(),
@@ -107,10 +107,9 @@ pub fn run(input: &str) -> i32 {
         cwd: cwd.clone(),
         pid,
         pid_started_at,
+        workspace_dirs: workspace_dirs.clone(),
         ..HookRequest::default()
     };
-    // tcasd knows this session, or something here concerns a workspace.
-    let known = local.marked(&sid) || local.managed(&cwd);
 
     match event.as_str() {
         "SessionStart" => {
@@ -120,8 +119,7 @@ pub fn run(input: &str) -> i32 {
             if !(known || clear) {
                 return 0;
             }
-            let workspace_dirs = startup_workspace_dirs(&v, pid, &cwd);
-            let h = HookRequest { event: "session_start".into(), source, workspace_dirs, ..base };
+            let h = HookRequest { event: "session_start".into(), source, ..base };
             if let Ok(r) = contact(&local, &h, deadline) {
                 context("SessionStart", r.context);
             }
@@ -150,13 +148,26 @@ pub fn run(input: &str) -> i32 {
         }
         "PreToolUse" if EDIT_TOOLS.contains(&tool_name.as_str()) => {
             let paths = edit_paths(&v, &cwd);
+            if paths.is_empty() {
+                if known || local.has_workspaces() {
+                    decision(
+                        "deny",
+                        &format!("tcas: {tool_name} hook input has no target file path; refusing edit to stay safe."),
+                        None,
+                    );
+                }
+                return 0;
+            }
             for p in &paths {
-                if let Some(reason) = local.protected(p) {
+                if let Some(reason) = local.protected(&cwd, &workspace_dirs, p) {
                     decision("deny", &reason, None);
                     return 0;
                 }
             }
-            if !paths.iter().any(|p| local.managed(p)) {
+            if !paths
+                .iter()
+                .any(|p| local.managed(p) || local.in_extra_ws_dir(&cwd, &workspace_dirs, p))
+            {
                 return 0;
             }
             let tool = HookTool {
@@ -168,14 +179,14 @@ pub fn run(input: &str) -> i32 {
             };
             let h = HookRequest { event: "pre_tool".into(), tool: Some(tool), ..base };
             match contact(&local, &h, deadline) {
-                Ok(r) if r.decision.as_deref() == Some("deny") => decision("deny", &denial_text(&r), None),
+                Ok(r) if r.decision.as_deref() == Some("deny") => decision("deny", &denial_text(&r, BG_HOW), None),
                 Ok(_) => {}
                 Err(e) => decision("deny", &unavailable(&e), None),
             }
             0
         }
         "PreToolUse" if tool_name == "Bash" => {
-            pre_bash(&local, &v, &cwd, &sid, base, deadline);
+            pre_bash(&local, &v, &cwd, &sid, known, base, deadline);
             0
         }
         "PostToolUse" | "PostToolUseFailure" => {
@@ -184,12 +195,20 @@ pub fn run(input: &str) -> i32 {
             let tool = match tool_name.as_str() {
                 t if EDIT_TOOLS.contains(&t) => {
                     let paths = edit_paths(&v, &cwd);
-                    let outside = local.managed(&cwd)
-                        && paths.iter().any(|p| local.root_of(p).is_none() && !local.is_exempt(p));
-                    if !(known || paths.iter().any(|p| local.managed(p)) || outside) {
+                    let extra = paths.iter().any(|p| local.in_extra_ws_dir(&cwd, &workspace_dirs, p));
+                    let outside =
+                        local.managed(&cwd) && paths.iter().any(|p| local.root_of(p).is_none() && !local.is_exempt(p));
+                    if !(known || paths.iter().any(|p| local.managed(p)) || extra || outside) {
                         return 0;
                     }
-                    HookTool { kind: "edit".into(), call_id, name: Some(tool_name.clone()), paths, failed, ..HookTool::default() }
+                    HookTool {
+                        kind: "edit".into(),
+                        call_id,
+                        name: Some(tool_name.clone()),
+                        paths,
+                        failed,
+                        ..HookTool::default()
+                    }
                 }
                 "Bash" => {
                     if !known {
@@ -210,10 +229,18 @@ pub fn run(input: &str) -> i32 {
                 }
                 "Read" | "Grep" => {
                     let paths = read_paths(&v, &cwd);
-                    if !(known || paths.iter().any(|p| local.managed(p))) {
+                    let extra = paths.iter().any(|p| local.in_extra_ws_dir(&cwd, &workspace_dirs, p));
+                    if !(known || paths.iter().any(|p| local.managed(p)) || extra) {
                         return 0;
                     }
-                    HookTool { kind: "read".into(), call_id, name: Some(tool_name.clone()), paths, failed, ..HookTool::default() }
+                    HookTool {
+                        kind: "read".into(),
+                        call_id,
+                        name: Some(tool_name.clone()),
+                        paths,
+                        failed,
+                        ..HookTool::default()
+                    }
                 }
                 _ => {
                     if !local.marked(&sid) {
@@ -234,15 +261,14 @@ pub fn run(input: &str) -> i32 {
             }
             let h = match event.as_str() {
                 "Stop" => {
-                    let running: Vec<String> = v
-                        .get("background_tasks")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter(|t| s(t, "status").is_none_or(|st| st == "running"))
-                        .filter_map(|t| s(t, "id").map(str::to_string))
-                        .collect();
-                    HookRequest { event: "stop".into(), background_running: Some(running), ..base }
+                    let running: Option<Vec<String>> =
+                        v.get("background_tasks").and_then(Value::as_array).map(|arr| {
+                            arr.iter()
+                                .filter(|t| s(t, "status").is_none_or(|st| st == "running"))
+                                .filter_map(|t| s(t, "id").map(str::to_string))
+                                .collect()
+                        });
+                    HookRequest { event: "stop".into(), background_running: running, ..base }
                 }
                 "SubagentStop" => HookRequest { event: "agent_stop".into(), ..base },
                 _ => HookRequest { event: "session_end".into(), source: s(&v, "reason").map(str::to_string), ..base },
@@ -267,7 +293,26 @@ fn write_env(sid: &str) {
 
 fn edit_paths(v: &Value, cwd: &str) -> Vec<String> {
     let input = v.get("tool_input").cloned().unwrap_or(Value::Null);
-    ["file_path", "notebook_path"].iter().filter_map(|k| s(&input, k)).map(|p| abs(cwd, p)).collect()
+    let mut out: Vec<String> = Vec::new();
+    for k in ["file_path", "notebook_path"] {
+        if let Some(p) = s(&input, k) {
+            let a = abs(cwd, p);
+            if !out.contains(&a) {
+                out.push(a);
+            }
+        }
+    }
+    if let Some(edits) = input.get("edits").and_then(Value::as_array) {
+        for item in edits {
+            if let Some(p) = s(item, "file_path") {
+                let a = abs(cwd, p);
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Extra directories attached at Claude Code launch via `--add-dir <dirs...>`
@@ -330,7 +375,8 @@ fn startup_workspace_dirs(v: &Value, pid: i32, cwd: &str) -> Vec<String> {
     for rel in [".claude/settings.json", ".claude/settings.local.json"] {
         if let Ok(text) = std::fs::read_to_string(cwd_path.join(rel))
             && let Ok(cfg) = serde_json::from_str::<Value>(&text)
-            && let Some(arr) = cfg.get("permissions").and_then(|p| p.get("additionalDirectories")).and_then(Value::as_array)
+            && let Some(arr) =
+                cfg.get("permissions").and_then(|p| p.get("additionalDirectories")).and_then(Value::as_array)
         {
             for item in arr.iter().filter_map(Value::as_str) {
                 push(item);
@@ -353,71 +399,46 @@ fn read_paths(v: &Value, cwd: &str) -> Vec<String> {
     out
 }
 
-/// Bash before it runs (harness.md sections 5.1, 5.2 and 5.5): `tcas`
-/// commands are approved here; paths only the user may change are refused
-/// here; the rest goes to tcasd (the guard and the reconcile window) when
-/// the command concerns a workspace. Fail-closed like edits (section 7).
-fn pre_bash(local: &Local, v: &Value, cwd: &str, sid: &str, base: HookRequest, deadline: Instant) {
+fn pre_bash(
+    local: &Local,
+    v: &Value,
+    cwd: &str,
+    sid: &str,
+    known: bool,
+    base: HookRequest,
+    deadline: Instant,
+) {
     let input = v.get("tool_input").cloned().unwrap_or(Value::Null);
-    let Some(command) = s(&input, "command") else { return };
-    let background = input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
-    let home = tcas_sys::home::user_home().map(|h| h.to_string_lossy().into_owned());
-    let parsed = shell::parse(command, cwd, home.as_deref());
-    let approve = local.ws_config(cwd).is_none_or(|c| c.bash.approve_tcas);
-
-    if let Some(args) = guard::tcas_command(&parsed) {
-        let words: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != "--json").collect();
-        let is_wait = words.len() >= 2 && words[0] == "lease" && words[1] == "wait";
-        let approved = approved(&words);
-        if is_wait && !background {
-            if approve {
-                let mut updated = input.clone();
-                updated["run_in_background"] = json!(true);
-                decision("allow", "tcas lease wait runs in the background (tcas)", Some(updated));
-            } else {
-                decision("deny", &wait_in_background(command), None);
+    let command = match input.get("command").and_then(Value::as_str) {
+        Some(c) if c.trim().is_empty() => return,
+        Some(c) => c,
+        None => {
+            if known || local.has_workspaces() {
+                decision("deny", "tcas: Bash tool input has no command string; refusing tool call to stay safe.", None);
             }
             return;
         }
-        if approved && approve {
-            decision("allow", "tcas command for sessions (tcas)", None);
-        }
-        return;
-    }
-    if guard::has_tcas_wait(&parsed) && !background {
-        decision("deny", &wait_in_background(command), None);
-        return;
-    }
-    if let Some(reason) = protected_in(local, &parsed) {
-        decision("deny", &reason, None);
-        return;
-    }
-    let dirs = bash_dirs(cwd, &parsed);
-    let concerns = dirs.iter().any(|d| local.managed(d));
-    if !(concerns || local.marked(sid)) {
-        return;
-    }
-    let tool = HookTool {
-        kind: "bash".into(),
-        call_id: s(v, "tool_use_id").unwrap_or("").to_string(),
-        name: Some("Bash".into()),
-        command: Some(command.to_string()),
-        background,
-        ..HookTool::default()
     };
-    let h = HookRequest { event: "pre_tool".into(), tool: Some(tool), ..base };
-    match contact(local, &h, deadline) {
-        Ok(r) if r.decision.as_deref() == Some("deny") => decision("deny", &denial_text(&r), None),
-        Ok(_) => {}
-        Err(e) if concerns => decision("deny", &unavailable(&e), None),
-        Err(_) => {}
+    let background = input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
+    let params = PreBashParams {
+        command,
+        cwd,
+        tool_name: "Bash",
+        call_id: s(v, "tool_use_id").unwrap_or(""),
+        wait_is_bg: background,
+        tool_bg: background,
+        tool_bg_id: None,
+        known_session: local.marked(sid),
+        bg_how: BG_HOW,
+    };
+    match check_pre_bash(local, params, base, deadline) {
+        PreBashDecision::PassThrough => {}
+        PreBashDecision::AllowTcas => decision("allow", "tcas command for sessions (tcas)", None),
+        PreBashDecision::RewriteWaitToBackground => {
+            let mut updated = input.clone();
+            updated["run_in_background"] = json!(true);
+            decision("allow", "tcas lease wait runs in the background (tcas)", Some(updated));
+        }
+        PreBashDecision::Deny(reason) => decision("deny", &reason, None),
     }
-}
-
-fn wait_in_background(command: &str) -> String {
-    let one: String = command.lines().next().unwrap_or("").chars().take(200).collect();
-    format!(
-        "tcas: tcas lease wait can run for a long time and must not hold up this turn. Run it on its own, as a \
-         background command (Bash tool, run_in_background), not inside a longer command line:\n  {one}"
-    )
 }

@@ -479,6 +479,9 @@ pub struct HookRequest {
     /// of an existing live session in the same harness process.
     #[serde(default)]
     pub subagent_candidate: bool,
+    /// Explicit parent session ID provided by the harness when spawning a subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<String>,
     /// Workspace directories attached to this session by the harness
     /// (`workspacePaths` in AGY, `--add-dir` / `/add-dir` in Claude Code).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

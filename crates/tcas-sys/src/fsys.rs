@@ -49,6 +49,23 @@ pub fn normalize(p: &Path) -> PathBuf {
     }
 }
 
+/// Resolves symlinks in both parent directories and the final component,
+/// including relative and dangling leaf symlinks (up to 40 hops). `p` must be
+/// absolute and lexically clean.
+pub fn resolve_symlinks(p: &Path) -> PathBuf {
+    let mut cur = normalize(p);
+    for _ in 0..40 {
+        match std::fs::read_link(&cur) {
+            Ok(target) => {
+                let base = cur.parent().unwrap_or(Path::new("/"));
+                cur = normalize(&absolute(base, &target));
+            }
+            Err(_) => break,
+        }
+    }
+    cur
+}
+
 /// Resolves every component, for directories that must exist (workspace roots).
 pub fn canonical_dir(p: &Path) -> std::io::Result<PathBuf> {
     let real = std::fs::canonicalize(p)?;
@@ -93,5 +110,41 @@ mod tests {
         let real_tmp = std::fs::canonicalize(&tmp).unwrap();
         let p = normalize(&tmp.join("tcas-no-such-dir/sub/file.txt"));
         assert_eq!(p, real_tmp.join("tcas-no-such-dir/sub/file.txt"));
+    }
+
+    #[test]
+    fn resolves_leaf_and_dangling_symlinks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let raw_dir = std::env::temp_dir().join(format!("tcas-fsys-test-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raw_dir);
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        let dir = TempDir(raw_dir);
+        let real = std::fs::canonicalize(&dir.0).unwrap();
+        let target_file = real.join("real.txt");
+        std::fs::write(&target_file, "x").unwrap();
+
+        let link1 = real.join("link1.txt");
+        let link2 = real.join("link2.txt");
+        std::os::unix::fs::symlink("real.txt", &link1).unwrap();
+        std::os::unix::fs::symlink(&link1, &link2).unwrap();
+        assert_eq!(resolve_symlinks(&link2), target_file);
+
+        let dangling = real.join("dangling.toml");
+        std::os::unix::fs::symlink("sub/.tcas.toml", &dangling).unwrap();
+        assert_eq!(resolve_symlinks(&dangling), real.join("sub/.tcas.toml"));
+
+        let cyc_a = real.join("cyc_a");
+        let cyc_b = real.join("cyc_b");
+        std::os::unix::fs::symlink(&cyc_b, &cyc_a).unwrap();
+        std::os::unix::fs::symlink(&cyc_a, &cyc_b).unwrap();
+        let _ = resolve_symlinks(&cyc_a);
     }
 }

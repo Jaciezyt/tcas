@@ -188,8 +188,7 @@ impl World {
         if let Some(w) = self.wss.iter().find(|w| w.row.id == spec || w.row.name == spec) {
             return Some(w);
         }
-        let p = fsys::normalize(&fsys::absolute(cwd, Path::new(spec)));
-        let p = std::fs::canonicalize(&p).unwrap_or(p);
+        let p = fsys::resolve_symlinks(&fsys::absolute(cwd, Path::new(spec)));
         self.root_of(&fsys::to_str(&p)).map(|(w, _)| w)
     }
 
@@ -247,9 +246,9 @@ fn has_git_component(rel: &str, ci: bool) -> bool {
 /// Resolves `input` (relative to `cwd`) through the steps of leases.md section 3.
 pub fn resolve(world: &World, global_exempt: &[ExemptDir], git: &Git, cwd: &Path, input: &str) -> Resolved {
     let dir_hint = input.ends_with('/');
-    let abs_path = fsys::normalize(&fsys::absolute(cwd, Path::new(input)));
+    let abs_path = fsys::resolve_symlinks(&fsys::absolute(cwd, Path::new(input)));
     let abs = fsys::to_str(&abs_path);
-    let is_dir = dir_hint || abs_path.is_dir();
+    let is_dir = abs_path.is_dir() || (dir_hint && !abs_path.is_file());
     let mut r = Resolved { input: input.to_string(), abs: abs.clone(), is_dir, managed: None, unmanaged: None };
 
     if let Some(e) = exempt::find(global_exempt, &abs) {

@@ -2,7 +2,8 @@
 //! `tcas hook <harness>` (daemon-and-cli.md section 4, harness.md sections
 //! 2 to 7). Nothing here knows which harness sent it.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rusqlite::params;
@@ -10,6 +11,7 @@ use serde_json::{Value, json};
 
 use tcas_core::config::Mode;
 use tcas_core::lease::{LeaseState, Source};
+use tcas_core::protect::{self, ProtectedHit};
 use tcas_core::proto::{HookRequest, HookResponse, HookTool, Outcome, ProcId, Request};
 use tcas_core::{abspath, brief, exempt, guard, lease, relpath, shell};
 use tcas_sys::fsys;
@@ -31,6 +33,18 @@ pub fn handle(env: &mut Env, req: &Request) -> R<Value> {
     env.agent = h.agent.clone();
     let res = if h.event == "session_end" {
         session_end(env, &sid, &h)?;
+        HookResponse::default()
+    } else if h.event == "session_start"
+        && h.subagent_candidate
+        && h.agent.is_none()
+        && h.source.as_deref() != Some("clear")
+        && store::session(env.c, &sid)?.is_none()
+        && env.world.by_cwd(&env.cwd).is_none()
+        && !h.workspace_dirs.iter().any(|d| env.world.root_of(&bashguard::real_dir(d)).is_some())
+    {
+        // Do not register an unconfirmed outside-workspace subagent candidate as a
+        // standalone root session on `session_start`; if it later acts on a parent's
+        // workspace, `resolve_subagent` can still alias it via `tool.paths`/`command`.
         HookResponse::default()
     } else {
         let pid = (h.pid > 0).then_some(ProcId { pid: h.pid, started_at: h.pid_started_at });
@@ -65,9 +79,49 @@ pub fn handle(env: &mut Env, req: &Request) -> R<Value> {
 }
 
 /// Maps a harness subagent conversation (e.g. AGY `invoke_subagent`, which gets
-/// its own `conversationId` inside the parent `agy` process with empty user
-/// input) onto its live parent session so both share leases (leases.md §9).
+/// its own `conversationId` inside the parent `agy` process) onto its live
+/// parent session so both share leases (leases.md section 9).
 fn resolve_subagent(env: &Env, h: &mut HookRequest, raw_sid: &str) -> R<String> {
+    let bind_to = |env: &Env, h: &mut HookRequest, parent_id: &str| -> R<String> {
+        env.c.execute(
+            "INSERT OR REPLACE INTO session_alias(alias, parent, created_at) VALUES(?1,?2,?3)",
+            params![raw_sid, parent_id, env.now],
+        )?;
+        daemon::mark(&env.d.home, raw_sid);
+        h.agent = Some(h.session.clone());
+        if h.event == "stop" {
+            h.event = "agent_stop".into();
+        }
+        Ok(parent_id.to_string())
+    };
+
+    // 1. Explicit parent session ID passed by the host takes priority.
+    if let Some(p_raw) = h.parent_session.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        let parent_sid = if p_raw.contains(':') {
+            p_raw.to_string()
+        } else {
+            format!("{}:{p_raw}", h.harness)
+        };
+        if parent_sid != raw_sid
+            && let Some(parent) = store::session(env.c, &parent_sid)?
+            && parent.harness == h.harness
+            && parent.state != "ended"
+        {
+            let pid_ok = match parent.pid {
+                Some(pid) if h.pid > 0 => {
+                    pid == h.pid
+                        && parent
+                            .pid_started_at
+                            .is_none_or(|st| (st - h.pid_started_at).abs() <= 1)
+                }
+                _ => true,
+            };
+            if pid_ok {
+                return bind_to(env, h, &parent.id);
+            }
+        }
+    }
+
     if !h.subagent_candidate {
         let _ = env.c.execute("DELETE FROM session_alias WHERE alias=?1", [raw_sid]);
         return Ok(raw_sid.to_string());
@@ -90,6 +144,66 @@ fn resolve_subagent(env: &Env, h: &mut HookRequest, raw_sid: &str) -> R<String> 
         return Ok(raw_sid.to_string());
     }
     if h.pid > 0 {
+        let cwd_s = fsys::to_str(&env.cwd);
+        let mut child_ws: BTreeSet<String> = BTreeSet::new();
+        if let Some(ws) = env.world.by_cwd(&env.cwd) {
+            child_ws.insert(ws.row.id.clone());
+        }
+        for d in &h.workspace_dirs {
+            let rd = bashguard::real_dir(d);
+            if let Some((ws, _)) = env.world.root_of(&rd) {
+                child_ws.insert(ws.row.id.clone());
+            }
+        }
+        if let Some(t) = &h.tool {
+            for p in &t.paths {
+                let rp = bashguard::real_dir(p);
+                if let Some((ws, _)) = env.world.root_of(&rp) {
+                    child_ws.insert(ws.row.id.clone());
+                }
+            }
+            if let Some(cmd) = &t.command {
+                let home = tcas_sys::home::user_home().map(|u| fsys::to_str(&u));
+                let parsed = shell::parse(cmd, &cwd_s, home.as_deref());
+                for s in &parsed.commands {
+                    if s.dir_known
+                        && let Some((ws, _)) = env.world.root_of(&bashguard::real_dir(&s.dir))
+                    {
+                        child_ws.insert(ws.row.id.clone());
+                    }
+                }
+            }
+        }
+
+        let same_cwd = |s: &store::SessionRow| -> bool {
+            cwd_s != "/"
+                && s.cwd.as_deref().is_some_and(|sc| {
+                    sc != "/" && {
+                        let ci = fsys::case_insensitive(Path::new(sc));
+                        abspath::contains(sc, &cwd_s, ci) || abspath::contains(&cwd_s, sc, ci)
+                    }
+                })
+        };
+        let ws_overlap = |s: &store::SessionRow| -> bool {
+            if child_ws.is_empty() {
+                return false;
+            }
+            if let Some(sc) = &s.cwd
+                && let Some((ws, _)) = env.world.root_of(sc)
+                && child_ws.contains(&ws.row.id)
+            {
+                return true;
+            }
+            for w in &child_ws {
+                if has_session_ws(env, &s.id, w).unwrap_or(false) {
+                    return true;
+                }
+            }
+            store::leases_session(env.c, &s.id)
+                .map(|ls| ls.iter().any(|l| child_ws.contains(&l.workspace)))
+                .unwrap_or(false)
+        };
+
         let mut candidates: Vec<store::SessionRow> = store::sessions(env.c)?
             .into_iter()
             .filter(|s| {
@@ -98,20 +212,12 @@ fn resolve_subagent(env: &Env, h: &mut HookRequest, raw_sid: &str) -> R<String> 
                     && s.state != "ended"
                     && s.pid == Some(h.pid)
                     && s.pid_started_at.is_some_and(|t| (t - h.pid_started_at).abs() <= 1)
+                    && (same_cwd(s) || ws_overlap(s))
             })
             .collect();
-        candidates.sort_by_key(|s| -s.started_at);
+        candidates.sort_by_key(|s| (!same_cwd(s), Reverse(s.started_at)));
         if let Some(parent) = candidates.first() {
-            env.c.execute(
-                "INSERT OR REPLACE INTO session_alias(alias, parent, created_at) VALUES(?1,?2,?3)",
-                params![raw_sid, parent.id, env.now],
-            )?;
-            daemon::mark(&env.d.home, raw_sid);
-            h.agent = Some(h.session.clone());
-            if h.event == "stop" {
-                h.event = "agent_stop".into();
-            }
-            return Ok(parent.id.clone());
+            return bind_to(env, h, &parent.id);
         }
     }
     Ok(raw_sid.to_string())
@@ -435,22 +541,30 @@ fn pre_bash(env: &mut Env, sid: &str, h: &HookRequest, t: &HookTool) -> R<HookRe
 }
 
 /// The paths only the user may change (harness.md section 4 step 1).
-fn protected(env: &Env, v: &Viewer, p: &str) -> Option<String> {
+fn protected(env: &Env, v: &Viewer, raw_p: &str) -> Option<String> {
+    let norm = fsys::to_str(&fsys::resolve_symlinks(&fsys::absolute(&env.cwd, Path::new(raw_p))));
     let home = &env.d.home.dir;
     let real = std::fs::canonicalize(home).unwrap_or_else(|_| home.clone());
-    for h in [home, &real] {
-        if abspath::contains(&fsys::to_str(h), p, false) {
-            return Some(text::config_file(&v.tilde(p), "part of tcas's own configuration and data"));
+    let home_ci = fsys::case_insensitive(if real.exists() { &real } else { home });
+    let home_s = fsys::to_str(home);
+    let real_s = fsys::to_str(&real);
+    let home_paths = [(home_s.as_str(), home_ci), (real_s.as_str(), home_ci)];
+
+    let roots: Vec<(&str, bool)> = env
+        .world
+        .wss
+        .iter()
+        .flat_map(|w| w.roots.iter().map(|r| (r.path.as_str(), r.ci)))
+        .collect();
+
+    match protect::check_path(&norm, &home_paths, &roots)? {
+        ProtectedHit::Home { path } => {
+            Some(text::config_file(&v.tilde(&path), "part of tcas's own configuration and data"))
+        }
+        ProtectedHit::WorkspaceConfig { path, .. } => {
+            Some(text::config_file(&v.path(&path, false), "tcas's configuration for this workspace"))
         }
     }
-    if let Some((_, root)) = env.world.root_of(p) {
-        let name = Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let is = if root.ci { name.eq_ignore_ascii_case(".tcas.toml") } else { name == ".tcas.toml" };
-        if is {
-            return Some(text::config_file(&v.path(p, false), "tcas's configuration for this workspace"));
-        }
-    }
-    None
 }
 
 fn pre_edit(env: &mut Env, sid: &str, h: &HookRequest, t: &HookTool) -> R<HookResponse> {

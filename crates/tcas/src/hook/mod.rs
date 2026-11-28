@@ -14,7 +14,8 @@ use tcas_core::abspath;
 use tcas_core::config::WorkspaceConfig;
 use tcas_core::exempt;
 use tcas_core::guard;
-use tcas_core::proto::{HookRequest, HookResponse};
+use tcas_core::protect::{self, ProtectedHit};
+use tcas_core::proto::{HookRequest, HookResponse, HookTool};
 use tcas_core::shell;
 use tcas_sys::fsys;
 use tcas_sys::home::Home;
@@ -63,8 +64,14 @@ pub struct Local {
 impl Local {
     pub fn load() -> Local {
         let home = Home::from_env();
-        let home_real = fsys::to_str(&std::fs::canonicalize(&home.dir).unwrap_or_else(|_| home.dir.clone()));
-        let home_ci = fsys::case_insensitive(Path::new(&home_real));
+        let home_real_path = std::fs::canonicalize(&home.dir).unwrap_or_else(|_| home.dir.clone());
+        let probe = if home_real_path.exists() {
+            home_real_path.as_path()
+        } else {
+            home.dir.parent().unwrap_or(Path::new("/"))
+        };
+        let home_ci = fsys::case_insensitive(probe);
+        let home_real = fsys::to_str(&home_real_path);
         let parsed: Option<WsJson> =
             std::fs::read_to_string(home.workspaces_json()).ok().and_then(|t| serde_json::from_str(&t).ok());
         let (wss, exempt) = match parsed {
@@ -94,31 +101,63 @@ impl Local {
         self.root_of(abs).is_some() && !self.is_exempt(abs)
     }
 
+    /// `path` lies inside an extra harness-attached directory (`--add-dir`,
+    /// `DirectoryAdded`, or `workspacePaths`) while `cwd` is in a managed workspace,
+    /// before `workspaces.json` has been updated with the new root.
+    pub fn in_extra_ws_dir(&self, cwd: &str, ws_dirs: &[String], path: &str) -> bool {
+        self.managed(cwd)
+            && ws_dirs.iter().any(|d| {
+                self.root_of(d).is_none()
+                    && !self.is_exempt(d)
+                    && abspath::contains(d, path, fsys::case_insensitive(Path::new(d)))
+            })
+    }
+
     /// tcasd has a record of this session.
     pub fn marked(&self, sid: &str) -> bool {
         self.home.session_marker(sid).exists()
     }
 
-    /// Paths only the user may change (harness.md section 4 step 1).
-    pub fn protected(&self, abs: &str) -> Option<String> {
-        let home = fsys::to_str(&self.home.dir);
-        if abspath::contains(&home, abs, self.home_ci) || abspath::contains(&self.home_real, abs, self.home_ci) {
-            return Some(format!(
-                "tcas: {abs} is part of tcas's own configuration and data. Only the user can change it; tell the \
-                 user what you need."
-            ));
-        }
-        if let Some((_, r)) = self.root_of(abs) {
-            let name = Path::new(abs).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let is = if r.case_insensitive { name.eq_ignore_ascii_case(".tcas.toml") } else { name == ".tcas.toml" };
-            if is {
-                return Some(format!(
-                    "tcas: {abs} is tcas's configuration for this workspace. Only the user can change it; tell the \
-                     user what you need."
-                ));
+    fn all_roots(&self, cwd: &str, ws_dirs: &[String]) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = self
+            .wss
+            .iter()
+            .flat_map(|w| w.roots.iter().map(|r| (r.path.clone(), r.case_insensitive)))
+            .collect();
+        if self.managed(cwd) {
+            for d in ws_dirs {
+                if self.root_of(d).is_none() && !self.is_exempt(d) {
+                    let ci = fsys::case_insensitive(Path::new(d));
+                    if !out.iter().any(|(p, _)| p == d) {
+                        out.push((d.clone(), ci));
+                    }
+                }
             }
         }
-        None
+        out
+    }
+
+    fn format_protected(hit: ProtectedHit) -> String {
+        match hit {
+            ProtectedHit::Home { path } => format!(
+                "tcas: {path} is part of tcas's own configuration and data. Only the user can change it; tell the \
+                 user what you need."
+            ),
+            ProtectedHit::WorkspaceConfig { path, .. } => format!(
+                "tcas: {path} is tcas's configuration for this workspace. Only the user can change it; tell the \
+                 user what you need."
+            ),
+        }
+    }
+
+    /// Paths only the user may change (harness.md section 4 step 1).
+    pub fn protected(&self, cwd: &str, ws_dirs: &[String], raw_or_abs: &str) -> Option<String> {
+        let resolved = abs(cwd, raw_or_abs);
+        let home = fsys::to_str(&self.home.dir);
+        let home_paths = [(home.as_str(), self.home_ci), (self.home_real.as_str(), self.home_ci)];
+        let roots = self.all_roots(cwd, ws_dirs);
+        let root_refs: Vec<(&str, bool)> = roots.iter().map(|(p, ci)| (p.as_str(), *ci)).collect();
+        protect::check_path(&resolved, &home_paths, &root_refs).map(Self::format_protected)
     }
 
     /// The `.tcas.toml` of the workspace holding `dir`.
@@ -158,29 +197,26 @@ pub fn approved(words: &[&str]) -> bool {
 
 /// Arguments or redirect targets naming tcas's home or a workspace's
 /// `.tcas.toml` (harness.md section 5.1). Read-only programs may name them.
-pub fn protected_in(local: &Local, parsed: &shell::Parsed) -> Option<String> {
-    for c in &parsed.commands {
-        let args: Vec<&str> =
-            if guard::is_read_only(c) { vec![] } else { c.words.iter().skip(1).map(|w| w.text()).collect() };
-        for w in args.into_iter().chain(c.redirects.iter().map(|w| w.text())) {
-            let w = if w.starts_with('-') { w.split_once('=').map(|(_, v)| v).unwrap_or("") } else { w };
-            if w.is_empty() {
-                continue;
-            }
-            if let Some(r) = local.protected(&abs(&c.dir, w)) {
-                return Some(r);
-            }
-        }
-    }
-    None
+pub fn protected_in(
+    local: &Local,
+    cwd: &str,
+    ws_dirs: &[String],
+    parsed: &shell::Parsed,
+    user_home: Option<&str>,
+) -> Option<String> {
+    let home = fsys::to_str(&local.home.dir);
+    let home_paths = [(home.as_str(), local.home_ci), (local.home_real.as_str(), local.home_ci)];
+    let roots = local.all_roots(cwd, ws_dirs);
+    let root_refs: Vec<(&str, bool)> = roots.iter().map(|(p, ci)| (p.as_str(), *ci)).collect();
+    let resolve = |p: &str| abs("/", p);
+    protect::check_parsed(parsed, user_home, resolve, &home_paths, &root_refs).map(Local::format_protected)
 }
 
-/// Directories a Bash command acts in, symlinks resolved: its own, every
-/// `cd`, and every `git -C`, `--work-tree` or `--git-dir` (harness.md
-/// section 5.1: a command run from outside a workspace that reaches into one
-/// is still guarded).
+/// Directories a Bash command acts in, symlinks (including leaf symlinks)
+/// resolved: its own, every `cd`, and every `git -C`, `--work-tree` or
+/// `--git-dir` (harness.md section 5.1).
 pub fn bash_dirs(cwd: &str, parsed: &shell::Parsed) -> Vec<String> {
-    let mut dirs: Vec<String> = vec![cwd.to_string()];
+    let mut dirs: Vec<String> = vec![abs("/", cwd)];
     for c in &parsed.commands {
         dirs.push(abs(cwd, &c.dir));
         if let Some(g) = guard::git_call(c) {
@@ -193,9 +229,124 @@ pub fn bash_dirs(cwd: &str, parsed: &shell::Parsed) -> Vec<String> {
     dirs
 }
 
-/// An absolute, normalized form of a path from the harness.
+/// An absolute, symlink-resolved form of a path from the harness.
 pub fn abs(cwd: &str, p: &str) -> String {
-    fsys::to_str(&fsys::normalize(&fsys::absolute(Path::new(cwd), Path::new(p))))
+    fsys::to_str(&fsys::resolve_symlinks(&fsys::absolute(Path::new(cwd), Path::new(p))))
+}
+
+/// The denial as the model reads it: tcasd's reason, then how to wait with
+/// the harness's background command mechanism (`bg_how`).
+pub fn denial_text(r: &HookResponse, bg_how: &str) -> String {
+    let mut t = r.reason.clone().unwrap_or_else(|| "tcas: refused.".into());
+    if let Some(w) = &r.wait_command {
+        let (it, file) = if r.wait_many { ("them", "these files") } else { ("it", "this file") };
+        if r.needs_user {
+            t.push_str(&format!(
+                "\nTo be told when {it} {} free, run this as a background command ({bg_how}):\n  \
+                 {w}\nIt returns only after the user has dealt with {it}.",
+                if r.wait_many { "are" } else { "is" }
+            ));
+        } else {
+            t.push_str(&format!(
+                "\nTo wait for {it}, run this as a background command ({bg_how}):\n  {w}\nThen \
+                 keep working on something that does not depend on {file}, or end your turn. You will\nbe \
+                 told when the lease is yours. Otherwise tell the user."
+            ));
+        }
+    }
+    t
+}
+
+pub fn wait_in_background(command: &str, bg_how: &str) -> String {
+    let one: String = command.lines().next().unwrap_or("").chars().take(200).collect();
+    format!(
+        "tcas: tcas lease wait can run for a long time and must not hold up this turn. Run it on its own, as a \
+         background command ({bg_how}), not inside a longer command line:\n  {one}"
+    )
+}
+
+pub enum PreBashDecision {
+    PassThrough,
+    AllowTcas,
+    RewriteWaitToBackground,
+    Deny(String),
+}
+
+pub struct PreBashParams<'a> {
+    pub command: &'a str,
+    pub cwd: &'a str,
+    pub tool_name: &'a str,
+    pub call_id: &'a str,
+    /// Already running asynchronously enough for `tcas lease wait`.
+    pub wait_is_bg: bool,
+    /// `HookTool.background` sent to `tcasd`.
+    pub tool_bg: bool,
+    /// `HookTool.background_id` sent to `tcasd`.
+    pub tool_bg_id: Option<String>,
+    /// Whether this session is already known/marked in TCAS.
+    pub known_session: bool,
+    pub bg_how: &'a str,
+}
+
+/// Shared `PreToolUse` Bash / `run_command` logic across Claude Code and AGY.
+pub fn check_pre_bash(
+    local: &Local,
+    p: PreBashParams<'_>,
+    base: HookRequest,
+    deadline: Instant,
+) -> PreBashDecision {
+    let home = tcas_sys::home::user_home().map(|h| h.to_string_lossy().into_owned());
+    let parsed = shell::parse(p.command, p.cwd, home.as_deref());
+    let approve = local.ws_config(p.cwd).is_none_or(|c| c.bash.approve_tcas);
+
+    if let Some(tcas_args) = guard::tcas_command(&parsed) {
+        let words: Vec<&str> = tcas_args.iter().map(String::as_str).filter(|a| *a != "--json").collect();
+        let is_wait = words.len() >= 2 && words[0] == "lease" && words[1] == "wait";
+        let is_approved = approved(&words);
+        if is_wait && !p.wait_is_bg {
+            if approve {
+                return PreBashDecision::RewriteWaitToBackground;
+            }
+            return PreBashDecision::Deny(wait_in_background(p.command, p.bg_how));
+        }
+        if is_approved && approve {
+            return PreBashDecision::AllowTcas;
+        }
+        return PreBashDecision::PassThrough;
+    }
+    if guard::has_tcas_wait(&parsed) && !p.wait_is_bg {
+        return PreBashDecision::Deny(wait_in_background(p.command, p.bg_how));
+    }
+    if let Some(reason) = protected_in(local, p.cwd, &base.workspace_dirs, &parsed, home.as_deref()) {
+        return PreBashDecision::Deny(reason);
+    }
+
+    let dirs = bash_dirs(p.cwd, &parsed);
+    let concerns = dirs
+        .iter()
+        .any(|d| local.managed(d) || local.in_extra_ws_dir(p.cwd, &base.workspace_dirs, d));
+    if !(concerns || p.known_session) {
+        return PreBashDecision::PassThrough;
+    }
+
+    let tool = HookTool {
+        kind: "bash".into(),
+        call_id: p.call_id.to_string(),
+        name: Some(p.tool_name.to_string()),
+        command: Some(p.command.to_string()),
+        background: p.tool_bg,
+        background_id: p.tool_bg_id,
+        ..HookTool::default()
+    };
+    let h = HookRequest { event: "pre_tool".into(), tool: Some(tool), ..base };
+    match contact(local, &h, deadline) {
+        Ok(r) if r.decision.as_deref() == Some("deny") => {
+            PreBashDecision::Deny(denial_text(&r, p.bg_how))
+        }
+        Ok(_) => PreBashDecision::PassThrough,
+        // Fail-closed whenever the command concerns a workspace OR comes from a known TCAS session.
+        Err(e) => PreBashDecision::Deny(unavailable(&e)),
+    }
 }
 
 /// The harness process: this process's parent (the plugin's forwarder
@@ -229,7 +380,7 @@ pub fn contact(local: &Local, h: &HookRequest, deadline: Instant) -> Result<Hook
     serde_json::from_value(r.result.unwrap_or_default()).map_err(|e| format!("tcasd sent an unexpected answer: {e}"))
 }
 
-/// The reason for refusing an edit when tcasd cannot be reached.
+/// The reason for refusing an edit or command when tcasd cannot be reached.
 pub fn unavailable(why: &str) -> String {
     format!(
         "tcas: tcasd is not available ({why}), so changes to files in this workspace are refused until it is back. \
