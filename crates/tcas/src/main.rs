@@ -127,6 +127,8 @@ enum GitHooksCmd {
 enum PluginCmd {
     /// Generate and install the plugin for a harness (user only).
     Install { harness: String },
+    /// Uninstall the plugin for a harness or all harnesses (user only).
+    Uninstall { harness: String },
     /// Print the plugin directory for a harness (writing it if needed), for
     /// `claude --plugin-dir`.
     Path { harness: String },
@@ -377,6 +379,7 @@ fn run(x: &Ctx, cmd: Cmd) -> Result<i32, i32> {
         Cmd::Doctor => doctor::run(x),
         Cmd::Hook { .. } | Cmd::GitHook { .. } | Cmd::Plugin(PluginCmd::Path { .. }) => unreachable!("handled in main"),
         Cmd::Plugin(PluginCmd::Install { harness }) => plugin::install(x, &harness)?,
+        Cmd::Plugin(PluginCmd::Uninstall { harness }) => plugin::uninstall(x, &harness)?,
         Cmd::Commit { message, paths } => commit::run(x, &message, paths)?,
         Cmd::GitHooks(g) => {
             let (op, repo) = match g {

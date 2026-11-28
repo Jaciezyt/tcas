@@ -40,7 +40,30 @@ TCAS also integrates cleanly with [ATC](https://github.com/Jaciezyt/atc) in `sha
 
 ## Install
 
-TCAS is built from source and needs Rust 1.88 or later.
+### Prebuilt release (macOS & Linux)
+
+Install `tcas` and `tcasd` into `~/.local/bin` (verifies SHA-256 checksums, stops any running `tcasd`, installs plugins for detected `claude` / `agy` CLIs, checks `PATH`, and runs `tcas doctor`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Jaciezyt/tcas/main/scripts/install.sh | sh
+```
+
+Supported release targets: `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`.
+
+Options and environment variables:
+
+```sh
+# Install binaries only without touching harness plugins
+curl -fsSL https://raw.githubusercontent.com/Jaciezyt/tcas/main/scripts/install.sh | sh -s -- --no-plugins
+
+# Pin a version or customize the install directory / mirror URL
+TCAS_VERSION=v0.1.0 TCAS_INSTALL_DIR=~/.local/bin \
+  curl -fsSL https://raw.githubusercontent.com/Jaciezyt/tcas/main/scripts/install.sh | sh
+```
+
+### Build from source
+
+Building from source requires Rust 1.88 or later:
 
 ```sh
 git clone https://github.com/Jaciezyt/tcas.git
@@ -48,15 +71,34 @@ cd tcas
 cargo install --path crates/tcas     # installs tcas and tcasd into ~/.cargo/bin
 ```
 
-Then add the plugin to the harnesses you use. This needs the harness's own command (`claude` or `agy`) on your `PATH`.
+### Harness plugins
+
+Add or remove the plugin for the harnesses you use (`claude` or `agy` on `PATH` for install; `uninstall` falls back to safe directory and JSON cleanup even when the harness CLI is absent):
 
 ```sh
 tcas plugin install claude
 tcas plugin install agy
 tcas doctor                          # checks the daemon, plugins, git hooks and configuration
+
+# Remove one or all harness plugins
+tcas plugin uninstall claude
+tcas plugin uninstall agy
+tcas plugin uninstall all
 ```
 
-Restart running sessions so they load the plugin. The plugin holds only hook configuration, a small forwarding script (`bin/tcas`) that invokes your installed `tcas`, and usage notes (`skills/tcas/SKILL.md`) for the agent; upgrading `tcas` does not require reinstalling the plugin (stop the old daemon with `tcas daemon stop` after upgrading). For AGY, make sure `tcas` itself is on your `PATH` (AGY's `run_command` does not add plugin `bin/` directories to `PATH`).
+Restart running sessions so they load (or unload) the plugin. The plugin holds only hook configuration, a small forwarding script (`bin/tcas`) that invokes your installed `tcas`, and usage notes (`skills/tcas/SKILL.md`) for the agent; upgrading `tcas` does not require reinstalling the plugin (stop the old daemon with `tcas daemon stop` after upgrading). For AGY, make sure `tcas` itself is on your `PATH` (AGY's `run_command` does not add plugin `bin/` directories to `PATH`).
+
+### Uninstall
+
+To completely remove TCAS—cleaning TCAS git hooks across all registered repositories first, uninstalling Claude Code and AGY plugins/caches/config entries, stopping `tcasd`, deleting `~/.tcas` (`$TCAS_HOME`), and removing installed `tcas` / `tcasd` binaries:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Jaciezyt/tcas/main/scripts/uninstall.sh | sh -s -- --yes
+# or from a local checkout (interactive confirmation by default):
+./scripts/uninstall.sh
+```
+
+Workspace `.tcas.toml` files in your repositories are preserved by default; pass `--purge-workspace-config` if you also want them deleted.
 
 ## Quick start
 
@@ -115,7 +157,7 @@ Your own edits are not restricted. Your commits, rebases and stashes are checked
 | `tcas exempt list` | anyone | Directories TCAS never manages, and why |
 | `tcas exempt add` / `remove <dir>` | user | Change the global exempt list |
 | `tcas git-hooks install\|remove\|status [repo]` | user (`status`: anyone) | Manage TCAS's config-based git hooks per checkout |
-| `tcas plugin install <claude\|agy>` / `path <claude\|agy>` | user (`path`: anyone) | Install plugins or print plugin directory path |
+| `tcas plugin install <claude\|agy>` / `uninstall <claude\|agy\|all>` / `path <claude\|agy>` | user (`path`: anyone) | Install or uninstall plugins, or print plugin directory path |
 | `tcas daemon start\|stop\|status` | user (`start`/`status`: anyone) | Control `tcasd` (it starts by itself when needed) |
 | `tcas doctor` / `tcas whoami` | anyone | Check installation health; show caller identity (`user` or session ID) |
 
@@ -218,6 +260,7 @@ The end-to-end tests start real `tcasd` processes over Unix sockets in temporary
 | `crates/tcasd` | The daemon: storage, request handlers, git queries, reconciliation, git hooks |
 | `crates/tcas` | The command line and both program entry points; end-to-end tests in `tests/` |
 | `plugins/` | The Claude Code and AGY plugins |
+| `scripts/` | Standalone `install.sh`, `uninstall.sh`, and multi-arch `package-release.sh` |
 | `tests/probe/` | Probe plugins and scripts that measure harness behavior |
 
 ## License

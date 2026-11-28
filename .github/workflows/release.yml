@@ -1,0 +1,215 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional existing Git tag to publish (e.g. v0.1.0); leave empty for build-only verification'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as prerelease'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            builder: cargo
+          - target: x86_64-apple-darwin
+            os: macos-14
+            builder: cargo
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            builder: zigbuild
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            builder: zigbuild
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install Zig and cargo-zigbuild for Linux musl targets
+        if: matrix.builder == 'zigbuild'
+        uses: mlugg/setup-zig@v2
+
+      - name: Install cargo-zigbuild
+        if: matrix.builder == 'zigbuild'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            ver="${tag#v}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            tag="${{ inputs.tag }}"
+            tag="v${tag#v}"
+            ver="${tag#v}"
+          else
+            ver="$(awk '
+              /^\[workspace\.package\]/ { in_pkg = 1; next }
+              /^\[/ { in_pkg = 0 }
+              in_pkg && /^version[[:space:]]*=/ {
+                gsub(/.*=[[:space:]]*"/, "")
+                gsub(/".*/, "")
+                print
+                exit
+              }
+            ' Cargo.toml)"
+            tag="v${ver}"
+          fi
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/package-release.sh \
+            --target "${{ matrix.target }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --builder "${{ matrix.builder }}" \
+            --locked \
+            --out-dir dist/release
+
+      - name: Verify archive layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="dist/release/tcas-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.tar.gz"
+          entries="$(tar -tzf "${archive}" | sort | tr '\n' ' ')"
+          if [[ "${entries}" != "tcas tcasd " ]]; then
+            echo "unexpected archive entries: ${entries}" >&2
+            exit 1
+          fi
+
+      - name: Upload target release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/release/tcas-v*-${{ matrix.target }}.tar.gz
+            dist/release/tcas-v*-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS
+        id: checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/release
+          rm -f SHA256SUMS
+          shopt -s nullglob
+          archives=(
+            tcas-v*-aarch64-apple-darwin.tar.gz
+            tcas-v*-x86_64-apple-darwin.tar.gz
+            tcas-v*-x86_64-unknown-linux-musl.tar.gz
+            tcas-v*-aarch64-unknown-linux-musl.tar.gz
+          )
+          if [[ "${#archives[@]}" -ne 4 ]]; then
+            echo "expected 4 target archives, found ${#archives[@]}: ${archives[*]}" >&2
+            exit 1
+          fi
+          sha256sum "${archives[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: |
+            dist/release/tcas-v*.tar.gz
+            dist/release/tcas-v*.tar.gz.sha256
+            dist/release/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          else
+            tag="v${{ inputs.tag }}"
+            tag="v${tag#vv}"
+          fi
+
+          prerelease_flag=()
+          if [[ "${{ inputs.prerelease }}" == "true" || "${tag}" == *-* ]]; then
+            prerelease_flag+=(--prerelease)
+          fi
+
+          assets=(
+            dist/release/tcas-"${tag}"-*.tar.gz
+            dist/release/tcas-"${tag}"-*.tar.gz.sha256
+            dist/release/SHA256SUMS
+          )
+
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" "${assets[@]}" --clobber
+          else
+            gh release create "${tag}" "${assets[@]}" \
+              --title "TCAS ${tag}" \
+              --generate-notes \
+              "${prerelease_flag[@]}"
+          fi

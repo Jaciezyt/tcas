@@ -10,8 +10,8 @@
 
 在开始之前，请确认本机满足以下条件：
 
-- **操作系统**：macOS 或 Linux（`tcasd` 通过 Unix Domain Socket 通信）。
-- **Rust 工具链**：Rust **1.88** 或更高版本（用于从源码编译 `tcas` 和 `tcasd`）。
+- **操作系统**：macOS（`arm64` / `x86_64`）或 Linux（`x86_64` / `aarch64`；`tcasd` 通过 Unix Domain Socket 通信）。
+- **Rust 工具链（仅源码编译需要）**：Rust **1.88** 或更高版本。若使用官方一键安装脚本安装预编译二进制，则无需安装 Rust。
 - **Git**：建议使用支持配置式钩子（`hook.<name>.event` / `hook.<name>.command`）的较新版本 Git（如 Git 2.54+）。较旧版本的 Git 仍可使用 TCAS 的文件租约和 Bash 护栏，但不会安装配置式 Git hooks（`tcas doctor` 会如实报告）。
 - **受支持的 Harness**：
   - **Claude Code**：最低要求 `2.1.295`（需要 hook 的 `onFailure` 支持；已实测 `2.1.327 - 2.1.331`）。
@@ -22,7 +22,38 @@
 
 ## 二、安装与构建
 
-目前 TCAS 通过源码构建安装。执行以下命令即可把 `tcas`（CLI）与 `tcasd`（守护进程）一同安装到 `~/.cargo/bin`：
+### 方式一：一键脚本安装（推荐）
+
+在 macOS 或 Linux 终端执行以下命令，脚本会自动识别当前架构（`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`），解析最新 GitHub Release 版本，下载预编译包并严格校验 SHA-256 摘要，随后将 `tcas` 与 `tcasd` 原子安装到 `~/.local/bin`：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Jaciezyt/tcas/main/scripts/install.sh | sh
+```
+
+安装脚本默认开启 `--with-plugins`：若本机已有旧版 `tcasd` 运行会先安全停止守护进程；若探测到 `PATH` 中装有 `claude` 或 `agy`，会自动执行 `tcas plugin install <harness>`；最后检查 `~/.local/bin` 是否在 `PATH` 中并运行 `tcas doctor` 验证健康状态。
+
+常用选项与环境变量：
+
+```sh
+# 仅安装 tcas 与 tcasd 二进制，跳过自动安装插件
+curl -fsSL https://raw.githubusercontent.com/Jaciezyt/tcas/main/scripts/install.sh | sh -s -- --no-plugins
+
+# 指定安装版本、自定义二进制目录或镜像下载基址
+TCAS_VERSION=v0.1.0 \
+TCAS_INSTALL_DIR="$HOME/.local/bin" \
+TCAS_RELEASE_BASE_URL="https://github.com/Jaciezyt/tcas/releases/download" \
+  curl -fsSL https://raw.githubusercontent.com/Jaciezyt/tcas/main/scripts/install.sh | sh
+```
+
+支持的环境变量一览：
+- `TCAS_INSTALL_DIR`：二进制安装目录（默认 `~/.local/bin`）
+- `TCAS_VERSION`：指定安装的标签或版本号（默认通过 `releases/latest` 重定向及 GitHub API 回退自动解析最新 tag）
+- `TCAS_RELEASE_BASE_URL`：Release 资产下载基址（默认 `https://github.com/Jaciezyt/tcas/releases/download`）
+- `TCAS_HOME`：覆盖默认运行目录 `~/.tcas`
+
+### 方式二：从源码编译安装
+
+如果你希望从源码构建安装，执行以下命令即可把 `tcas`（CLI）与 `tcasd`（守护进程）一同安装到 `~/.cargo/bin`：
 
 ```sh
 git clone https://github.com/Jaciezyt/tcas.git
@@ -30,14 +61,14 @@ cd tcas
 cargo install --path crates/tcas
 ```
 
-安装完成后，确认 `~/.cargo/bin` 已在 `PATH` 中，并验证命令可用：
+安装完成后，确认安装目录（`~/.local/bin` 或 `~/.cargo/bin`）已在 `PATH` 中，并验证命令可用：
 
 ```sh
 which tcas tcasd
 tcas --version
 ```
 
-> **提示**：如果你使用 **Antigravity CLI（AGY）**，请务必确保 `tcas` 位于系统/用户的 `PATH` 中（例如 `~/.cargo/bin` 或 `~/.tcas/bin`）。与 Claude Code 不同，AGY 的 `run_command` 工具不会把插件自带的 `bin/` 目录加入 `PATH`。
+> **提示**：如果你使用 **Antigravity CLI（AGY）**，请务必确保 `tcas` 位于系统/用户的 `PATH` 中（例如 `~/.local/bin`、`~/.cargo/bin` 或 `~/.atc/bin`）。与 Claude Code 不同，AGY 的 `run_command` 工具不会把插件自带的 `bin/` 目录加入 `PATH`。
 
 ---
 
@@ -78,7 +109,19 @@ tcas plugin install agy
 
 Codex 的钩子与插件适配目前仍在规划中，当前版本的 `tcas plugin install` **不支持** `codex`（运行 `tcas plugin install codex` 会返回 `unknown harness "codex" (known: claude, agy)`）。详见 [集成机制与故障排查](integrations-and-troubleshooting.md#三codex-集成现状)。
 
-### 4. 重启会话并运行健康检查
+### 4. 卸载 Harness 插件
+
+当需要从某个（或全部）编码 Agent 移除 TCAS 插件时，可在用户终端执行：
+
+```sh
+tcas plugin uninstall claude   # 仅卸载 Claude Code 插件与本地 marketplace
+tcas plugin uninstall agy      # 仅卸载 AGY 插件
+tcas plugin uninstall all      # 依次卸载 Claude Code 与 AGY 插件（幂等）
+```
+
+与 `install` 相同，`tcas plugin uninstall` 受 `user_only` 守卫保护（Agent 会话调用返回退出码 `6`），支持 `--json` 输出结构化清理详情。即便本机已卸载 `claude` 或 `agy` CLI，该命令也会安全兜底清理 `~/.tcas/plugins/`、插件缓存目录以及 `~/.claude/` 和 `~/.gemini/config/` 下与 `tcas` 相关的 JSON 条目，同时完整保留其他插件和用户配置。
+
+### 5. 重启会话并运行健康检查
 
 插件安装完成后，**重启正在运行的 Claude Code 或 AGY 会话**使其加载新钩子，然后执行诊断：
 
@@ -249,6 +292,29 @@ tcas lease release src/auth/
 ```sh
 tcas workspace close
 ```
+
+---
+
+## 六、彻底卸载 TCAS
+
+如果希望从本机彻底移除 TCAS，请使用官方卸载脚本 `scripts/uninstall.sh`（不要直接只删 `tcas` 二进制，否则已打开仓库的 `.git/config` 中仍会保留 `include.path` 钩子引用，或 Agent 中残留插件配置）：
+
+```sh
+# 远程一键执行（非交互模式需显式传 --yes）
+curl -fsSL https://raw.githubusercontent.com/Jaciezyt/tcas/main/scripts/uninstall.sh | sh -s -- --yes
+
+# 或在本地仓库中运行（默认弹出交互确认）
+./scripts/uninstall.sh
+```
+
+`uninstall.sh` 严格按以下顺序清理，确保不留坏钩子或残余配置：
+1. **清理所有仓库 Git hooks**：综合 `tcas workspace list --json`、`$TCAS_HOME/workspaces.json` 与 `$TCAS_HOME/tcas.db` 发现全部受管仓库，先执行 `tcas git-hooks remove` 并兜底清除 `.git/config` 中的 `include.path "$TCAS_HOME/git-hooks.gitconfig"`。
+2. **卸载全部 Agent 插件**：调用 `tcas plugin uninstall all`，并兜底清理 Claude Code 与 AGY 的插件缓存目录与 JSON 注册项（不会误删其他无关插件）。
+3. **停止后台守护进程**：执行 `tcas daemon stop` 并兜底检查 `$TCAS_HOME/tcasd.pid` 确保 `tcasd` 退出。
+4. **删除数据目录**：移除 `$TCAS_HOME`（默认 `~/.tcas`，包含数据库、套接字、日志、插件与会话记录）。
+5. **删除已安装二进制**：清理 `$TCAS_INSTALL_DIR`、`~/.local/bin`、`~/.cargo/bin`、`~/.atc/bin`、`/usr/local/bin` 及 `PATH` 中的 `tcas` 与 `tcasd`。
+
+> **关于 `.tcas.toml`**：默认情况下，各项目根目录下的 `.tcas.toml` 不会被自动删除（脚本仅在汇总中列出提示）。如果确认希望一并删除受管工作区根目录下的 `.tcas.toml`，可传入 `--purge-workspace-config`。
 
 ---
 

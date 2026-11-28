@@ -59,7 +59,7 @@ TCAS 通过以下顺序识别命令发起者（可用 `tcas whoami` 验证）：
   - `workspace add`：会话一次仅可添加一个 checkout 根目录。
   - `workspace close`：会话只能关闭自己打开的 workspace，且整个 workspace 下不能有任何租约或其他活跃会话，不可使用 `--force`。
   - `workspace remove`：会话只能移除自己添加的非首个根目录，且被移除的该根目录下不能有任何租约（不检查同 workspace 其他根目录上的活跃会话），不可使用 `--force`。
-- **仅用户可用（会话执行返回退出码 `6`）**：`workspace set`、`workspace close --force`、`workspace remove --force`、`lease grant`、`lease transfer`、`lease release --force`、`session end`、`exempt add`、`exempt remove`、`git-hooks install`、`git-hooks remove`、`plugin install`、`daemon stop`。
+- **仅用户可用（会话执行返回退出码 `6`）**：`workspace set`、`workspace close --force`、`workspace remove --force`、`lease grant`、`lease transfer`、`lease release --force`、`session end`、`exempt add`、`exempt remove`、`git-hooks install`、`git-hooks remove`、`plugin install`、`plugin uninstall`、`daemon stop`。
 
 ---
 
@@ -171,6 +171,7 @@ tcas stats --since 7d --repo api
 | 命令与参数 | 权限 | 说明 |
 |---|---|---|
 | `tcas plugin install <claude\|agy>` | 仅用户 | 生成插件文件到 `~/.tcas/plugins/` 并调用对应 Harness CLI 注册、更新及启用插件 |
+| `tcas plugin uninstall <claude\|agy\|all>` | 仅用户 | 卸载对应（或全部）Harness 插件与本地 marketplace，并在 CLI 缺失时兜底清理残留目录与 JSON 配置条目 |
 | `tcas plugin path <claude\|agy>` | 所有人 | 生成（如需要）并打印对应 Harness 插件目录路径，便于配合 `claude --plugin-dir` 调试 |
 | `tcas git-hooks install [repo]` | 仅用户 | 为指定仓库（省略时为当前仓库，或当前 workspace 全部仓库）添加 `include.path` 启用配置式 Git hooks |
 | `tcas git-hooks remove [repo]` | 仅用户 | 仅移除 TCAS 写入的 `include.path` 行，不影响仓库原有配置和钩子 |
