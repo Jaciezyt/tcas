@@ -60,7 +60,7 @@ fn checkout_of<'a>(env: &'a Env, dir: &str) -> Option<Checkout<'a>> {
         .filter(|r| r.root == root.name && relpath::contains(&relpath::key(&r.dir, root.ci), &key))
         .max_by_key(|r| r.dir.len())
         .map(|r| r.dir.clone());
-    let on_disk = crate::repos::owning(&root.path, dir);
+    let on_disk = crate::repos::owning(&root.path, dir, root.ci);
     let best = match (known, on_disk) {
         (Some(k), Some(d)) => if d.len() > k.len() { d } else { k },
         (k, d) => k.or(d)?,
@@ -76,15 +76,7 @@ fn others_in(env: &Env, co: &Checkout, me: &str) -> R<Vec<LeaseRow>> {
     let all = store::leases_ws(env.c, &co.ws.row.id)?;
     Ok(all
         .into_iter()
-        .filter(|l| l.session != me && l.root == co.root)
-        .filter(|l| match &l.repo {
-            Some(r) => {
-                relpath::key(r, ci) == mine_key
-                    || (l.is_prefix && relpath::contains(&l.path_key, &mine_key))
-            }
-            // A directory lease spanning checkouts counts in each of them.
-            None => l.is_prefix && (relpath::contains(&l.path_key, &mine_key) || relpath::contains(&mine_key, &l.path_key)),
-        })
+        .filter(|l| l.session != me && engine::lease_in_checkout(l, &co.root, &mine_key, ci))
         .collect())
 }
 
@@ -192,7 +184,8 @@ pub fn real_dir(d: &str) -> String {
 /// The guard for one Bash command (harness.md section 5.1). `None` lets it run.
 pub fn check(env: &Env, sid: &str, command: &str, cwd: &str) -> R<Option<Refusal>> {
     let home = tcas_sys::home::user_home().map(|h| fsys::to_str(&h));
-    let parsed = shell::parse(command, cwd, home.as_deref());
+    let norm_cwd = real_dir(cwd);
+    let parsed = shell::parse(command, &norm_cwd, home.as_deref());
     if let Some(r) = protected(env, &parsed, home.as_deref()) {
         return Ok(Some(r));
     }
@@ -666,7 +659,8 @@ fn check_git(env: &Env, sid: &str, call: &GitCall) -> R<Option<Refusal>> {
                 match def {
                     None => None,
                     Some(d) => match guard::expand_alias(&call, &d) {
-                        Some(next) => {
+                        Some(mut next) => {
+                            next.dir = real_dir(&next.dir);
                             call = next;
                             continue;
                         }

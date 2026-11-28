@@ -96,10 +96,9 @@ pub fn with_tx(d: &'static Daemon, req: &Request, f: impl FnOnce(&mut Env) -> R<
     Ok(v)
 }
 
-/// Runs `f` in one transaction. The caller may hold the waits lock (waits
-/// are always locked before the database) and passes their summary. Paths
-/// freed on the way are returned for [`notify_freed`], which the caller runs
-/// once it has let go of the waits.
+/// Runs `f` in one transaction. `d.waits()` must NOT be held by the caller;
+/// pass a previously captured `waiting` summary. Side effects on `d.windows()`
+/// and `workspaces.json` happen only after `tx.commit()` succeeds.
 pub fn with_tx_inner_freed<T>(
     d: &'static Daemon,
     req: &Request,
@@ -113,16 +112,32 @@ pub fn with_tx_inner_freed<T>(
     let cwd = canonical_cwd(&req.cwd);
     let caller = identify(&tx, &d.home, req.session.as_deref(), &req.ancestors, &cwd.to_string_lossy(), now)?;
     let world = World::load(&tx)?;
-    let mut env = Env { d, c: &tx, world, g, now, caller, agent: None, cwd, waiting, freed: Default::default() };
+    let mut env = Env {
+        d,
+        c: &tx,
+        world,
+        g,
+        now,
+        caller,
+        agent: None,
+        cwd,
+        waiting,
+        freed: Default::default(),
+        win_ops: Default::default(),
+    };
     let changed = housekeeping(&mut env)?;
     let v = f(&mut env)?;
     if changed || reread || req.op.starts_with("workspace.") || req.op.starts_with("exempt.") {
         env.reload()?;
     }
-    crate::wsjson::write(d, &env.world, &env.g);
+    let world_out = env.world.clone();
+    let g_out = env.g.clone();
     let freed = std::mem::take(&mut *env.freed.borrow_mut());
+    let win_ops = std::mem::take(&mut *env.win_ops.borrow_mut());
     drop(env);
     tx.commit()?;
+    crate::reconcile::commit_ops(d, win_ops);
+    crate::wsjson::write(d, &world_out, &g_out);
     drop(conn);
     d.kick();
     Ok((v, freed))
@@ -131,7 +146,7 @@ pub fn with_tx_inner_freed<T>(
 /// Delivers `lease.freed` notices to interested sessions after releasing locks,
 /// letting waiting sessions take freed paths synchronously first (harness.md
 /// section 6). Never call while holding `d.waits()`.
-pub fn notify_freed(d: &'static Daemon, freed: Vec<Freed>) {
+pub fn notify_freed(d: &Daemon, freed: Vec<Freed>) {
     if freed.is_empty() {
         return;
     }
@@ -139,12 +154,19 @@ pub fn notify_freed(d: &'static Daemon, freed: Vec<Freed>) {
     if has_waits {
         crate::waits::evaluate(d);
     }
+    notify_freed_db_only(d, freed);
+}
+
+pub fn notify_freed_db_only(d: &Daemon, freed: Vec<Freed>) {
+    if freed.is_empty() {
+        return;
+    }
     if let Err(e) = notify_freed_db(d, freed) {
         crate::daemon::log(format!("notify_freed: {}", e.message));
     }
 }
 
-fn notify_freed_db(d: &'static Daemon, freed: Vec<Freed>) -> R<()> {
+fn notify_freed_db(d: &Daemon, freed: Vec<Freed>) -> R<()> {
     let mut conn = d.db();
     let tx = conn.transaction()?;
     let world = World::load(&tx)?;

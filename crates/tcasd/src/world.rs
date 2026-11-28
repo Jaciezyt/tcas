@@ -248,7 +248,8 @@ pub fn resolve(world: &World, global_exempt: &[ExemptDir], git: &Git, cwd: &Path
     let dir_hint = input.ends_with('/');
     let abs_path = fsys::resolve_symlinks(&fsys::absolute(cwd, Path::new(input)));
     let abs = fsys::to_str(&abs_path);
-    let is_dir = abs_path.is_dir() || (dir_hint && !abs_path.is_file());
+    let exists_non_dir = !abs_path.is_dir() && std::fs::symlink_metadata(&abs_path).is_ok();
+    let is_dir = abs_path.is_dir() || (dir_hint && !exists_non_dir);
     let mut r = Resolved { input: input.to_string(), abs: abs.clone(), is_dir, managed: None, unmanaged: None };
 
     if let Some(e) = exempt::find(global_exempt, &abs) {
@@ -278,7 +279,11 @@ pub fn resolve(world: &World, global_exempt: &[ExemptDir], git: &Git, cwd: &Path
     }
     let start = if is_dir { nearest_existing(&abs_path) } else { nearest_existing(abs_path.parent().unwrap_or(&abs_path)) };
     let start_s = fsys::to_str(&start);
-    let repo = if abspath::contains(&root.path, &start_s, root.ci) { repos::owning(&root.path, &start_s) } else { None };
+    let repo = if abspath::contains(&root.path, &start_s, root.ci) {
+        repos::owning(&root.path, &start_s, root.ci)
+    } else {
+        None
+    };
     if let Some(repo_dir) = &repo {
         let in_repo = relpath::strip(repo_dir, &rel);
         if !in_repo.is_empty() {

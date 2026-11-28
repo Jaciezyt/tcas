@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS lease(
   is_prefix INTEGER NOT NULL, repo TEXT, session TEXT NOT NULL, state TEXT NOT NULL,
   source TEXT NOT NULL, brief TEXT, acquired_at INTEGER NOT NULL, touched_at INTEGER NOT NULL,
   committed_at INTEGER, edited_at INTEGER, stalled_at INTEGER,
-  PRIMARY KEY(workspace, root, path_key));
+  PRIMARY KEY(workspace, root, path_key, is_prefix));
 CREATE INDEX IF NOT EXISTS lease_session ON lease(session);
 CREATE TABLE IF NOT EXISTS open_call(
   session TEXT NOT NULL, agent TEXT, call_id TEXT NOT NULL, kind TEXT NOT NULL, paths TEXT,
@@ -84,6 +84,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("session", "broadcast_brief", "TEXT"),
     ("session", "suggested_at", "INTEGER"),
     ("session", "turn", "INTEGER NOT NULL DEFAULT 0"),
+    ("lease", "committed_at", "INTEGER"),
     ("lease", "edited_at", "INTEGER"),
     ("lease", "stalled_at", "INTEGER"),
 ];
@@ -99,6 +100,35 @@ fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn migrate_lease_pk(conn: &Connection) -> rusqlite::Result<()> {
+    let is_prefix_in_pk: bool = {
+        let mut st = conn.prepare("PRAGMA table_info(lease)")?;
+        let cols: Vec<(String, i64)> = st
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(5)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        cols.iter().any(|(name, pk)| name == "is_prefix" && *pk > 0)
+    };
+    if !is_prefix_in_pk {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;\
+             CREATE TABLE lease_new(\
+               workspace TEXT NOT NULL, root TEXT NOT NULL, path TEXT NOT NULL, path_key TEXT NOT NULL,\
+               is_prefix INTEGER NOT NULL, repo TEXT, session TEXT NOT NULL, state TEXT NOT NULL,\
+               source TEXT NOT NULL, brief TEXT, acquired_at INTEGER NOT NULL, touched_at INTEGER NOT NULL,\
+               committed_at INTEGER, edited_at INTEGER, stalled_at INTEGER,\
+               PRIMARY KEY(workspace, root, path_key, is_prefix));\
+             INSERT INTO lease_new SELECT \
+               workspace, root, path, path_key, is_prefix, repo, session, state, source, brief,\
+               acquired_at, touched_at, committed_at, edited_at, stalled_at FROM lease;\
+             DROP TABLE lease;\
+             ALTER TABLE lease_new RENAME TO lease;\
+             CREATE INDEX IF NOT EXISTS lease_session ON lease(session);\
+             COMMIT;",
+        )?;
+    }
+    Ok(())
+}
+
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -106,6 +136,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.execute_batch(SCHEMA)?;
     add_missing_columns(&conn)?;
+    migrate_lease_pk(&conn)?;
     let v: Option<String> =
         conn.query_row("SELECT value FROM meta WHERE key='schema'", [], |r| r.get(0)).optional()?;
     if v.is_none() {
@@ -314,17 +345,17 @@ fn lease_row(r: &Row) -> rusqlite::Result<LeaseRow> {
 }
 
 pub fn leases_ws(c: &Connection, ws: &str) -> rusqlite::Result<Vec<LeaseRow>> {
-    let mut st = c.prepare(&format!("SELECT {LEASE_COLS} FROM lease WHERE workspace=?1 ORDER BY root, path_key"))?;
+    let mut st = c.prepare(&format!("SELECT {LEASE_COLS} FROM lease WHERE workspace=?1 ORDER BY root, path_key, is_prefix DESC"))?;
     st.query_map([ws], lease_row)?.collect()
 }
 
 pub fn leases_session(c: &Connection, s: &str) -> rusqlite::Result<Vec<LeaseRow>> {
-    let mut st = c.prepare(&format!("SELECT {LEASE_COLS} FROM lease WHERE session=?1 ORDER BY workspace, root, path_key"))?;
+    let mut st = c.prepare(&format!("SELECT {LEASE_COLS} FROM lease WHERE session=?1 ORDER BY workspace, root, path_key, is_prefix DESC"))?;
     st.query_map([s], lease_row)?.collect()
 }
 
 pub fn leases_all(c: &Connection) -> rusqlite::Result<Vec<LeaseRow>> {
-    let mut st = c.prepare(&format!("SELECT {LEASE_COLS} FROM lease ORDER BY workspace, root, path_key"))?;
+    let mut st = c.prepare(&format!("SELECT {LEASE_COLS} FROM lease ORDER BY workspace, root, path_key, is_prefix DESC"))?;
     st.query_map([], lease_row)?.collect()
 }
 
@@ -354,8 +385,8 @@ pub fn insert_lease(c: &Connection, l: &LeaseRow) -> rusqlite::Result<()> {
 
 pub fn delete_lease(c: &Connection, l: &LeaseRow) -> rusqlite::Result<()> {
     c.execute(
-        "DELETE FROM lease WHERE workspace=?1 AND root=?2 AND path_key=?3",
-        params![l.workspace, l.root, l.path_key],
+        "DELETE FROM lease WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?4",
+        params![l.workspace, l.root, l.path_key, l.is_prefix as i64],
     )?;
     Ok(())
 }
@@ -461,4 +492,58 @@ pub fn events_for_stats(c: &Connection, ws: &str) -> rusqlite::Result<Vec<EventV
         })
     })?
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_lease_pk_and_keeps_file_and_dir_distinct() {
+        let dir = Path::new("/tmp").join(format!("tcas-store-test-{}-{}", std::process::id(), tcas_sys::clock::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("tcas.db");
+        {
+            let legacy = Connection::open(&db_path).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE lease(\
+                       workspace TEXT NOT NULL, root TEXT NOT NULL, path TEXT NOT NULL, path_key TEXT NOT NULL,\
+                       is_prefix INTEGER NOT NULL, repo TEXT, session TEXT NOT NULL, state TEXT NOT NULL,\
+                       source TEXT NOT NULL, brief TEXT, acquired_at INTEGER NOT NULL, touched_at INTEGER NOT NULL,\
+                       PRIMARY KEY(workspace, root, path_key));\
+                     INSERT INTO lease VALUES('w','r','foo','foo',0,'','A','active','edit',NULL,10,10);",
+                )
+                .unwrap();
+        }
+        let conn = open(&db_path).unwrap();
+        let dir_row = LeaseRow {
+            workspace: "w".into(),
+            root: "r".into(),
+            path: "foo".into(),
+            path_key: "foo".into(),
+            is_prefix: true,
+            repo: Some("".into()),
+            session: "A".into(),
+            state: LeaseState::Active,
+            source: Source::Cli,
+            brief: Some("dir".into()),
+            acquired_at: 20,
+            touched_at: 20,
+            committed_at: None,
+            edited_at: None,
+            stalled_at: None,
+        };
+        insert_lease(&conn, &dir_row).unwrap();
+        let rows = leases_ws(&conn, "w").unwrap();
+        assert_eq!(rows.len(), 2, "dir lease must not overwrite file lease on same path_key");
+        assert!(rows.iter().any(|r| r.is_prefix && r.source == Source::Cli));
+        assert!(rows.iter().any(|r| !r.is_prefix && r.source == Source::Edit));
+
+        delete_lease(&conn, &dir_row).unwrap();
+        let rem = leases_ws(&conn, "w").unwrap();
+        assert_eq!(rem.len(), 1);
+        assert!(!rem[0].is_prefix);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

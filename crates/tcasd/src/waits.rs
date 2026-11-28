@@ -12,7 +12,8 @@ use tcas_core::proto::{AcquireResult, CycleStep, Outcome, PathRef};
 use tcas_core::wait::{self, Graph};
 
 use crate::daemon::{Caller, Daemon, R, log};
-use crate::engine::{self, AcqReq, Env};
+use crate::engine::{self, AcqReq, Env, Freed};
+use crate::handlers;
 use crate::world::World;
 
 pub struct WaitEntry {
@@ -122,84 +123,233 @@ pub fn describe(waits: &Waits, me: &str, extra: Pending<'_>, cycle: &[String]) -
     out
 }
 
-/// One evaluation of every wait, in the order they started.
-pub fn evaluate(d: &Daemon) {
-    let mut waits = d.waits();
-    if waits.list.is_empty() {
+#[derive(Clone)]
+struct WaitSnap {
+    id: u64,
+    session: String,
+    ws: String,
+    cwd: PathBuf,
+    inputs: Vec<String>,
+    brief: Option<String>,
+}
+
+/// Newly granted `(root, path, is_dir)` triples from an `AcquireResult`
+/// (excluding leases that were merely renewed).
+pub fn newly_granted_from(r: &AcquireResult) -> Vec<(String, String, bool)> {
+    r.granted
+        .iter()
+        .filter(|g| !g.renewed)
+        .map(|g| (g.path.root.clone(), g.path.path.clone(), g.path.is_dir))
+        .collect()
+}
+
+/// Releases `Source::Wait` leases that were just granted in a commit window
+/// when the waiting client already cancelled/disconnected before receiving them.
+pub fn compensate_wait_grant(d: &Daemon, ws_id: &str, sid: &str, newly_granted: &[(String, String, bool)]) {
+    if newly_granted.is_empty() {
         return;
     }
-    let now = tcas_sys::clock::now_ms();
-    waits.list.sort_by_key(|w| (w.started_at, w.id));
-    let ids: Vec<u64> = waits.list.iter().map(|w| w.id).collect();
-    for id in ids {
-        let Some(idx) = waits.list.iter().position(|w| w.id == id) else { continue };
-        // Sessions that are waiting are not stalled (leases.md section 6).
-        let waiting = waits.summary();
-        let w = &waits.list[idx];
-        let res = attempt(d, w, now, waiting);
-        match res {
-            Ok(Attempt::Granted(mut r)) => {
-                let w = waits.remove(id).expect("present");
-                r.waited_ms = Some(now - w.started_at);
-                changed_while_waiting(d, &w, &mut r);
-                finish(d, &w, r, "wait.granted");
+    let res: R<Vec<Freed>> = (|| {
+        let mut conn = d.db();
+        let tx = conn.transaction()?;
+        let now = tcas_sys::clock::now_ms();
+        let world = World::load(&tx)?;
+        let g = d.global();
+        let env = Env {
+            d,
+            c: &tx,
+            world,
+            g,
+            now,
+            caller: Caller::Session(sid.to_string()),
+            agent: None,
+            cwd: PathBuf::from("/"),
+            waiting: HashMap::new(),
+            freed: Default::default(),
+            win_ops: Default::default(),
+        };
+        for l in crate::store::leases_session(&tx, sid)? {
+            if l.workspace == ws_id
+                && l.source == Source::Wait
+                && l.edited_at.is_none()
+                && newly_granted.iter().any(|(r, p, is_dir)| l.root == *r && l.path == *p && l.is_prefix == *is_dir)
+            {
+                engine::release(&env, &l, "released", None)?;
             }
-            Ok(Attempt::Gone) => {
-                let w = waits.remove(id).expect("present");
-                let mut r = AcquireResult::new(Outcome::Cancelled);
-                r.refusal = Some("the waiting session has ended".into());
-                finish(d, &w, r, "wait.cancelled");
-            }
-            Ok(Attempt::Denied(mut r, edges, next)) => {
-                if now >= waits.list[idx].deadline {
-                    let w = waits.remove(id).expect("present");
-                    r.outcome = Outcome::Timeout;
-                    r.waited_ms = Some(now - w.started_at);
-                    finish(d, &w, r, "wait.timeout");
-                } else {
-                    let w = &mut waits.list[idx];
-                    w.edges = edges;
-                    w.next_change = next;
-                }
-            }
-            Err(e) => log(format!("wait {id}: {}", e.message)),
         }
+        let _ = tx.execute(
+            "DELETE FROM notice WHERE session=?1 AND kind='wait.granted' AND delivered_at IS NULL",
+            [sid],
+        );
+        let freed = std::mem::take(&mut *env.freed.borrow_mut());
+        let win_ops = std::mem::take(&mut *env.win_ops.borrow_mut());
+        drop(env);
+        tx.commit()?;
+        crate::reconcile::commit_ops(d, win_ops);
+        Ok(freed)
+    })();
+    match res {
+        Ok(freed) => {
+            handlers::notify_freed(d, freed);
+            d.kick();
+        }
+        Err(e) => log(format!("compensate_wait_grant {sid}: {}", e.message)),
     }
-    // A cycle that formed after registration: end the latest wait in it.
-    while let Some(cycle) = wait::any_cycle(&waits.graph()) {
-        let Some(victim) = waits
+}
+
+/// One evaluation of every wait, in the order they started.
+/// `d.waits()` is held only for brief in-memory snapshots/updates, never
+/// across SQLite transactions or `git` subprocesses.
+pub fn evaluate(d: &Daemon) {
+    let snaps: Vec<WaitSnap> = {
+        let mut waits = d.waits();
+        if waits.list.is_empty() {
+            return;
+        }
+        waits.list.sort_by_key(|w| (w.started_at, w.id));
+        waits
             .list
             .iter()
-            .filter(|w| cycle.contains(&w.session))
-            .max_by_key(|w| (w.started_at, w.id))
-            .map(|w| w.id)
-        else {
-            break;
+            .map(|w| WaitSnap {
+                id: w.id,
+                session: w.session.clone(),
+                ws: w.ws.clone(),
+                cwd: w.cwd.clone(),
+                inputs: w.inputs.clone(),
+                brief: w.brief.clone(),
+            })
+            .collect()
+    };
+
+    for snap in snaps {
+        // Sessions that are waiting are not stalled (leases.md section 6).
+        let waiting = {
+            let waits = d.waits();
+            if !waits.list.iter().any(|w| w.id == snap.id) {
+                continue;
+            }
+            waits.summary()
         };
-        let w = waits.remove(victim).expect("present");
-        let g = waits.graph();
-        let mut r = AcquireResult::new(Outcome::Deadlock);
-        r.session = w.session.clone();
-        r.wanted = w.wanted_refs.clone();
-        let mut g2 = g.clone();
-        for (h, _, _) in &w.edges {
-            g2.entry(w.session.clone()).or_default().insert(h.clone());
+        let now = tcas_sys::clock::now_ms();
+        let res = attempt(d, &snap, now, waiting);
+        match res {
+            Ok(Attempt::Granted(mut r, newly_granted, freed)) => {
+                handlers::notify_freed_db_only(d, freed);
+                let removed = d.waits().remove(snap.id);
+                let Some(w) = removed else {
+                    // Waiter cancelled while `attempt` was committing.
+                    compensate_wait_grant(d, &snap.ws, &snap.session, &newly_granted);
+                    continue;
+                };
+                r.waited_ms = Some((now - w.started_at).max(0));
+                changed_while_waiting(d, &w, &mut r);
+                if !finish_granted(d, &w, r, &newly_granted) {
+                    continue;
+                }
+            }
+            Ok(Attempt::Refused(mut r, freed)) => {
+                handlers::notify_freed_db_only(d, freed);
+                if let Some(w) = d.waits().remove(snap.id) {
+                    r.waited_ms = Some((now - w.started_at).max(0));
+                    finish(d, &w, r, "wait.refused");
+                }
+            }
+            Ok(Attempt::Gone) => {
+                if let Some(w) = d.waits().remove(snap.id) {
+                    let mut r = AcquireResult::new(Outcome::Cancelled);
+                    r.refusal = Some("the waiting session has ended".into());
+                    finish(d, &w, r, "wait.cancelled");
+                }
+            }
+            Ok(Attempt::Denied(mut r, edges, next, freed)) => {
+                handlers::notify_freed_db_only(d, freed);
+                let timed_out = {
+                    let mut waits = d.waits();
+                    if let Some(idx) = waits.list.iter().position(|w| w.id == snap.id) {
+                        if now >= waits.list[idx].deadline {
+                            Some(waits.list.remove(idx))
+                        } else {
+                            let w = &mut waits.list[idx];
+                            w.edges = edges;
+                            w.next_change = next;
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(w) = timed_out {
+                    r.outcome = Outcome::Timeout;
+                    r.waited_ms = Some((now - w.started_at).max(0));
+                    finish(d, &w, r, "wait.timeout");
+                }
+            }
+            Err(e) => {
+                log(format!("wait {}: {}", snap.id, e.message));
+                let timed_out = {
+                    let mut waits = d.waits();
+                    if waits.list.iter().any(|w| w.id == snap.id && now >= w.deadline) {
+                        waits.remove(snap.id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(w) = timed_out {
+                    let mut r = AcquireResult::new(Outcome::Timeout);
+                    r.session = w.session.clone();
+                    r.wanted = w.wanted_refs.clone();
+                    r.waited_ms = Some((now - w.started_at).max(0));
+                    finish(d, &w, r, "wait.timeout");
+                }
+            }
         }
-        if let Some(c) = wait::cycle_through(&g2, &w.session) {
-            r.cycle = describe(&waits, &w.session, Some((&w.session, &w.edges)), &c);
+    }
+
+    // A cycle that formed after registration: end the latest wait in it.
+    let now = tcas_sys::clock::now_ms();
+    let deadlocked: Vec<(WaitEntry, AcquireResult)> = {
+        let mut waits = d.waits();
+        let mut victims = Vec::new();
+        while let Some(cycle) = wait::any_cycle(&waits.graph()) {
+            let Some(victim) = waits
+                .list
+                .iter()
+                .filter(|w| cycle.contains(&w.session))
+                .max_by_key(|w| (w.started_at, w.id))
+                .map(|w| w.id)
+            else {
+                break;
+            };
+            let w = waits.remove(victim).expect("present");
+            let g = waits.graph();
+            let mut r = AcquireResult::new(Outcome::Deadlock);
+            r.session = w.session.clone();
+            r.wanted = w.wanted_refs.clone();
+            let mut g2 = g.clone();
+            for (h, _, _) in &w.edges {
+                g2.entry(w.session.clone()).or_default().insert(h.clone());
+            }
+            if let Some(c) = wait::cycle_through(&g2, &w.session) {
+                r.cycle = describe(&waits, &w.session, Some((&w.session, &w.edges)), &c);
+            }
+            r.waited_ms = Some((now - w.started_at).max(0));
+            victims.push((w, r));
         }
-        r.waited_ms = Some(now - w.started_at);
+        victims
+    };
+    for (w, r) in deadlocked {
         finish(d, &w, r, "wait.deadlock");
     }
 }
 
 enum Attempt {
-    Granted(AcquireResult),
-    Denied(AcquireResult, Vec<(String, PathRef, PathRef)>, Option<i64>),
+    Granted(AcquireResult, Vec<(String, String, bool)>, Vec<Freed>),
+    Refused(AcquireResult, Vec<Freed>),
+    Denied(AcquireResult, Vec<(String, PathRef, PathRef)>, Option<i64>, Vec<Freed>),
     Gone,
 }
 
-fn attempt(d: &Daemon, w: &WaitEntry, now: i64, waiting: HashMap<String, Vec<String>>) -> R<Attempt> {
+fn attempt(d: &Daemon, w: &WaitSnap, now: i64, waiting: HashMap<String, Vec<String>>) -> R<Attempt> {
     let mut conn = d.db();
     let tx = conn.transaction()?;
     if let Some(s) = crate::store::session(&tx, &w.session)?
@@ -218,6 +368,7 @@ fn attempt(d: &Daemon, w: &WaitEntry, now: i64, waiting: HashMap<String, Vec<Str
         cwd: w.cwd.clone(),
         waiting,
         freed: Default::default(),
+        win_ops: Default::default(),
     };
     let acq = engine::acquire(
         &env,
@@ -230,12 +381,55 @@ fn attempt(d: &Daemon, w: &WaitEntry, now: i64, waiting: HashMap<String, Vec<Str
             record_denial: false,
         },
     )?;
+    let freed = std::mem::take(&mut *env.freed.borrow_mut());
+    let win_ops = std::mem::take(&mut *env.win_ops.borrow_mut());
+    drop(env);
     let out = match acq.result.outcome {
-        Outcome::Granted => Attempt::Granted(acq.result),
-        _ => Attempt::Denied(acq.result, acq.holders, acq.next_change),
+        Outcome::Granted => {
+            let newly = newly_granted_from(&acq.result);
+            Attempt::Granted(acq.result, newly, freed)
+        }
+        Outcome::Refused => Attempt::Refused(acq.result, freed),
+        _ => Attempt::Denied(acq.result, acq.holders, acq.next_change, freed),
     };
     tx.commit()?;
+    crate::reconcile::commit_ops(d, win_ops);
     Ok(out)
+}
+
+fn finish_granted(d: &Daemon, w: &WaitEntry, r: AcquireResult, newly_granted: &[(String, String, bool)]) -> bool {
+    let now = tcas_sys::clock::now_ms();
+    let paths: Vec<String> = if r.wanted.is_empty() {
+        w.wanted.clone()
+    } else {
+        r.wanted.iter().map(|p| p.display.clone()).collect()
+    };
+    {
+        let conn = d.db();
+        let _ = crate::store::event(
+            &conn,
+            now,
+            Some(&w.ws),
+            Some(&w.session),
+            "wait.granted",
+            json!({ "paths": paths, "waited_ms": (now - w.started_at).max(0) }),
+        );
+        let _ = crate::store::notice(&conn, now, &w.session, "wait.granted", json!({ "workspace": w.ws, "result": r }));
+    }
+    if w.tx.send(r).is_err() {
+        compensate_wait_grant(d, &w.ws, &w.session, newly_granted);
+        let conn = d.db();
+        let _ = crate::store::event(
+            &conn,
+            now,
+            Some(&w.ws),
+            Some(&w.session),
+            "wait.cancelled",
+            json!({ "paths": w.wanted, "waited_ms": (now - w.started_at).max(0) }),
+        );
+        return false;
+    }
+    true
 }
 
 fn changed_while_waiting(d: &Daemon, w: &WaitEntry, r: &mut AcquireResult) {
@@ -310,5 +504,164 @@ pub fn run(d: &'static Daemon) {
             return;
         }
         evaluate(d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Condvar, Mutex, RwLock, atomic::AtomicBool};
+    use tcas_sys::home::Home;
+
+    fn make_daemon(base: &std::path::Path) -> Daemon {
+        let home_dir = base.join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::write(home_dir.join("config.toml"), "[exempt]\nbuiltin = false\n").unwrap();
+        let home = Home { dir: home_dir.clone() };
+        let conn = crate::store::open(&home.db()).unwrap();
+        let g = crate::daemon::load_global(&home);
+        Daemon {
+            home,
+            db: Mutex::new(conn),
+            git: crate::git::Git::new(),
+            global: RwLock::new(g),
+            waits: Mutex::new(Waits::default()),
+            kick_flag: Mutex::new(false),
+            kick_cv: Condvar::new(),
+            stopping: AtomicBool::new(false),
+            started_at: 1,
+            pid: 1,
+            socket: home_dir.join("tcasd.sock"),
+            windows: Mutex::new(Default::default()),
+            last_wsjson: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn dropped_receiver_in_commit_window_compensates_wait_grant_and_err_checks_deadline() {
+        let base = std::path::Path::new("/tmp")
+            .join(format!("tcas-waits-test-{}-{}", std::process::id(), tcas_sys::clock::now_ms()));
+        let base = {
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::canonicalize(&base).unwrap()
+        };
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        let d = make_daemon(&base);
+        {
+            let conn = d.db();
+            conn.execute(
+                "INSERT INTO workspace(id, name, mode, opened_by, created_at, git_hooks) VALUES('ws1','repo',NULL,'user',1,0)",
+                [],
+            )
+            .unwrap();
+            crate::store::insert_root(
+                &conn,
+                &crate::store::RootRow {
+                    workspace: "ws1".into(),
+                    name: "repo".into(),
+                    ord: 0,
+                    path: repo.to_string_lossy().into_owned(),
+                    ci: false,
+                    added_by: "user".into(),
+                    added_at: 1,
+                },
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session(id, harness, state, started_at, last_seen_at) VALUES('B','manual','active',1,1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 1. Waiter's `rx` is already dropped when `evaluate` grants `a.txt`:
+        // `finish_granted` must detect `SendError` and compensate-release `Source::Wait`.
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        let now = tcas_sys::clock::now_ms();
+        let pref = PathRef {
+            root: "repo".into(),
+            path: "a.txt".into(),
+            is_dir: false,
+            display: "a.txt".into(),
+            abs: repo.join("a.txt").to_string_lossy().into_owned(),
+        };
+        d.waits().list.push(WaitEntry {
+            id: 1,
+            session: "B".into(),
+            ws: "ws1".into(),
+            cwd: repo.clone(),
+            inputs: vec!["a.txt".into()],
+            wanted: vec!["a.txt".into()],
+            wanted_refs: vec![pref.clone()],
+            brief: Some("need a".into()),
+            started_at: now - 100,
+            deadline: now + 60_000,
+            edges: vec![],
+            next_change: None,
+            snapshot: vec![],
+            tx,
+        });
+
+        evaluate(&d);
+        assert!(d.waits().list.is_empty());
+        let held = crate::store::leases_ws(&d.db(), "ws1").unwrap();
+        assert!(held.is_empty(), "disconnected waiter must not retain Source::Wait lease: {held:?}");
+
+        // 2. `Err(e)` branch (e.g. paths across two workspaces -> Fail::bad) past `deadline`
+        // must still expire and remove the wait entry rather than leaking forever.
+        let repo2 = base.join("repo2");
+        std::fs::create_dir_all(&repo2).unwrap();
+        std::fs::write(repo2.join("b.txt"), "world\n").unwrap();
+        {
+            let conn = d.db();
+            conn.execute(
+                "INSERT INTO workspace(id, name, mode, opened_by, created_at, git_hooks) VALUES('ws2','repo2',NULL,'user',1,0)",
+                [],
+            )
+            .unwrap();
+            crate::store::insert_root(
+                &conn,
+                &crate::store::RootRow {
+                    workspace: "ws2".into(),
+                    name: "repo2".into(),
+                    ord: 0,
+                    path: repo2.to_string_lossy().into_owned(),
+                    ci: false,
+                    added_by: "user".into(),
+                    added_at: 1,
+                },
+            )
+            .unwrap();
+        }
+        let (tx2, rx2) = mpsc::channel();
+        d.waits().list.push(WaitEntry {
+            id: 2,
+            session: "B".into(),
+            ws: "ws1".into(),
+            cwd: repo.clone(),
+            inputs: vec![
+                repo.join("a.txt").to_string_lossy().into_owned(),
+                repo2.join("b.txt").to_string_lossy().into_owned(),
+            ],
+            wanted: vec!["a.txt".into()],
+            wanted_refs: vec![pref],
+            brief: None,
+            started_at: now - 5_000,
+            deadline: now - 1,
+            edges: vec![],
+            next_change: None,
+            snapshot: vec![],
+            tx: tx2,
+        });
+
+        evaluate(&d);
+        assert!(d.waits().list.is_empty(), "expired wait hitting Err(e) must be removed");
+        let got = rx2.try_recv().expect("timeout result sent");
+        assert_eq!(got.outcome, Outcome::Timeout);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

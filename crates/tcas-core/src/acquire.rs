@@ -66,9 +66,9 @@ pub fn own_cover(session: &str, w: &Want, held: &[Held]) -> Option<usize> {
         if !lease::covers(&h.key, h.is_prefix, &w.key, w.is_dir) {
             continue;
         }
-        let exact = h.key == w.key;
+        let exact = h.key == w.key && h.is_prefix == w.is_dir;
         match best {
-            Some(b) if held[b].key == w.key => {}
+            Some(b) if held[b].key == w.key && held[b].is_prefix == w.is_dir => {}
             _ if exact => best = Some(i),
             None => best = Some(i),
             Some(b) if held[b].key.len() < h.key.len() => best = Some(i),

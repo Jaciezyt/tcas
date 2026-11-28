@@ -30,24 +30,31 @@ pub fn info(pid: i32) -> Option<ProcInfo> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_stat(stat: &str, btime: i64, hz: i64) -> Option<ProcInfo> {
+    // The command name is in parentheses and may contain spaces or ')'.
+    let after = stat.rfind(')')?.checked_add(2)?;
+    let rest = stat.get(after..)?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // After the name: state(3) ppid(4) ... starttime(22); index from field 3.
+    let ppid: i32 = fields.get(1)?.parse().ok()?;
+    let ticks: i64 = fields.get(19)?.parse().ok()?;
+    let started_at = btime.saturating_mul(1000).saturating_add(ticks.saturating_mul(1000) / hz.max(1));
+    Some(ProcInfo { ppid, started_at })
+}
+
 #[cfg(target_os = "linux")]
 pub fn info(pid: i32) -> Option<ProcInfo> {
     if pid <= 0 {
         return None;
     }
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name is in parentheses and may contain spaces.
-    let rest = &stat[stat.rfind(')')? + 2..];
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    // After the name: state(3) ppid(4) ... starttime(22); index from field 3.
-    let ppid: i32 = fields.get(1)?.parse().ok()?;
-    let ticks: i64 = fields.get(19)?.parse().ok()?;
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as i64;
     let btime: i64 = std::fs::read_to_string("/proc/stat")
         .ok()?
         .lines()
         .find_map(|l| l.strip_prefix("btime ").and_then(|v| v.trim().parse().ok()))?;
-    Some(ProcInfo { ppid, started_at: btime * 1000 + ticks * 1000 / hz })
+    parse_linux_stat(&stat, btime, hz)
 }
 
 pub fn proc_id(pid: i32) -> Option<ProcId> {
@@ -162,5 +169,22 @@ mod tests {
         assert!(!alive(me, i.started_at - 10_000));
         assert!(!ancestors().is_empty());
         assert!(!args(me).is_empty());
+    }
+
+    #[test]
+    fn truncated_or_weird_linux_stat_never_panics() {
+        assert!(parse_linux_stat("", 1000, 100).is_none());
+        assert!(parse_linux_stat("42 (bash", 1000, 100).is_none());
+        assert!(parse_linux_stat("42 (bash)", 1000, 100).is_none());
+        assert!(parse_linux_stat("42 (bash) ", 1000, 100).is_none());
+        assert!(parse_linux_stat("42 (bash)é", 1000, 100).is_none());
+        // Valid 22+ fields with spaces and ')' inside comm:
+        // pid(1) comm(2) state(3) ppid(4) pgrp(5) session(6) tty(7) tpgid(8) flags(9)
+        // minflt(10) cminflt(11) majflt(12) cmajflt(13) utime(14) stime(15) cutime(16)
+        // cstime(17) priority(18) nice(19) threads(20) itrealvalue(21) starttime(22)
+        let stat = "42 (my ) cmd) S 7 42 42 0 -1 0 0 0 0 0 1 2 0 0 20 0 1 0 250 0";
+        let p = parse_linux_stat(stat, 1_700_000_000, 100).expect("valid stat");
+        assert_eq!(p.ppid, 7);
+        assert_eq!(p.started_at, 1_700_000_000_000 + 2_500);
     }
 }

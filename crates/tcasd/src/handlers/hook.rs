@@ -360,8 +360,8 @@ fn take_over(env: &Env, sid: &str, h: &HookRequest) -> R<Option<String>> {
         let leases = store::leases_session(env.c, &o.id)?;
         for l in &leases {
             env.c.execute(
-                "UPDATE lease SET session=?4, state='active' WHERE workspace=?1 AND root=?2 AND path_key=?3",
-                params![l.workspace, l.root, l.path_key, sid],
+                "UPDATE lease SET session=?4, state='active' WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
+                params![l.workspace, l.root, l.path_key, sid, l.is_prefix as i64],
             )?;
             if let Some(ws) = env.world.ws(&l.workspace) {
                 paths.push(ws.display(&l.root, &l.path, l.is_prefix));
@@ -372,7 +372,7 @@ fn take_over(env: &Env, sid: &str, h: &HookRequest) -> R<Option<String>> {
             params![o.id, sid],
         )?;
         env.c.execute("DELETE FROM open_call WHERE session=?1", [&o.id])?;
-        reconcile::drop_session(env.d, &o.id);
+        reconcile::drop_session(env, &o.id);
         env.c.execute("DELETE FROM interest WHERE session=?1", [&o.id])?;
         env.c.execute("DELETE FROM session_ws WHERE session=?1", [&o.id])?;
         env.c.execute("DELETE FROM read_hint WHERE session=?1 OR holder=?1", [&o.id])?;
@@ -401,14 +401,14 @@ fn session_end(env: &mut Env, sid: &str, h: &HookRequest) -> R<()> {
         // dirty files are orphaned as usual, so they read right if it never
         // comes.
         env.c.execute("DELETE FROM open_call WHERE session=?1", [sid])?;
-        reconcile::drop_session(env.d, sid);
+        reconcile::drop_session(env, sid);
         env.c.execute("DELETE FROM interest WHERE session=?1", [sid])?;
         let leases = store::leases_session(env.c, sid)?;
         for ws in env.world.wss.clone() {
             let ls: Vec<&store::LeaseRow> = leases.iter().filter(|l| l.workspace == ws.row.id).collect();
             let dirty = engine::dirty_of(env, &ws, &ls);
             for l in ls {
-                if dirty.contains(&(l.root.clone(), l.path_key.clone())) {
+                if !l.is_prefix && dirty.contains(&(l.root.clone(), l.path_key.clone())) {
                     if let Some(since) = l.stalled_at {
                         env.event(
                             Some(&l.workspace),
@@ -418,7 +418,7 @@ fn session_end(env: &mut Env, sid: &str, h: &HookRequest) -> R<()> {
                         )?;
                     }
                     env.c.execute(
-                        "UPDATE lease SET state='orphaned', stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3",
+                        "UPDATE lease SET state='orphaned', stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=0",
                         params![l.workspace, l.root, l.path_key],
                     )?;
                     env.event(Some(&l.workspace), Some(sid), "lease.orphaned", json!({ "root": l.root, "path": l.path }))?;
@@ -465,7 +465,7 @@ fn stop(env: &mut Env, sid: &str, h: &HookRequest) -> R<HookResponse> {
             "UPDATE open_call SET background_id=call_id WHERE session=?1 AND agent IS NULL AND kind='bash' AND background_id IS NULL",
             [sid],
         )?;
-        reconcile::promote_foreground_bash(env.d, sid);
+        reconcile::promote_foreground_bash(env, sid);
     } else {
         let mut rep = reconcile::Reported::default();
         let mut said = reconcile::close_foreground(env, sid, None, &mut rep)?;
@@ -526,7 +526,7 @@ fn pre_bash(env: &mut Env, sid: &str, h: &HookRequest, t: &HookTool) -> R<HookRe
     reconcile::open(env, sid, h.agent.as_deref(), &t.call_id, command)?;
     let bg_id = if t.background && t.background_id.is_some() {
         if let Some(id) = &t.background_id {
-            reconcile::to_background(env.d, sid, &t.call_id, id);
+            reconcile::to_background(env, sid, &t.call_id, id);
         }
         t.background_id.clone()
     } else {
@@ -595,11 +595,15 @@ fn pre_edit(env: &mut Env, sid: &str, h: &HookRequest, t: &HookTool) -> R<HookRe
     let acq = if strict {
         // Nothing is granted implicitly: try, and undo a grant of anything
         // the session did not already hold.
+        let freed_before = env.freed.borrow().len();
+        let win_before = env.win_ops.borrow().len();
         env.c.execute_batch("SAVEPOINT strict_edit")?;
         let acq = engine::acquire(env, &req)?;
         let new: Vec<_> = acq.result.granted.iter().filter(|g| !g.renewed).map(|g| g.path.clone()).collect();
         if acq.result.outcome == Outcome::Granted && !new.is_empty() {
             env.c.execute_batch("ROLLBACK TO strict_edit; RELEASE strict_edit")?;
+            env.freed.borrow_mut().truncate(freed_before);
+            env.win_ops.borrow_mut().truncate(win_before);
             env.event(Some(&ws_id), Some(sid), "edit.refused", json!({ "paths": inputs, "why": "strict" }))?;
             let mut reason = text::strict(&v, &new);
             if !has_session_ws(env, sid, &ws_id)? {
@@ -622,7 +626,7 @@ fn pre_edit(env: &mut Env, sid: &str, h: &HookRequest, t: &HookTool) -> R<HookRe
                  VALUES(?1,?2,?3,'edit',?4,NULL,?5)",
                 params![sid, h.agent, t.call_id, serde_json::to_string(&inputs).unwrap(), env.now],
             )?;
-            reconcile::edited(env.d, sid, &inputs, env.now);
+            reconcile::edited(env, sid, &inputs, env.now);
             let foreign: Vec<String> =
                 acq.result.granted.iter().filter(|g| g.foreign_changes).map(|g| g.path.display.clone()).collect();
             if !foreign.is_empty() {
@@ -670,7 +674,7 @@ fn post_tool(env: &mut Env, sid: &str, h: &HookRequest) -> R<HookResponse> {
                     "UPDATE open_call SET background_id=?3 WHERE session=?1 AND call_id=?2",
                     params![sid, t.call_id, id],
                 )?;
-                reconcile::to_background(env.d, sid, &t.call_id, id);
+                reconcile::to_background(env, sid, &t.call_id, id);
             }
             None => {
                 env.c.execute("DELETE FROM open_call WHERE session=?1 AND call_id=?2", params![sid, t.call_id])?;
@@ -895,14 +899,14 @@ fn touch(env: &Env, sid: &str, paths: &[String]) -> R<()> {
                 continue;
             }
             if lease::covers(&l.path_key, l.is_prefix, &key, is_dir) || is_dir && relpath::contains(&key, &l.path_key) {
-                hit.insert((l.workspace.clone(), l.root.clone(), l.path_key.clone()));
+                hit.insert((l.workspace.clone(), l.root.clone(), l.path_key.clone(), l.is_prefix));
             }
         }
     }
-    for (w, r, k) in hit {
+    for (w, r, k, is_prefix) in hit {
         env.c.execute(
-            "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3",
-            params![w, r, k, env.now],
+            "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
+            params![w, r, k, env.now, is_prefix as i64],
         )?;
     }
     Ok(())
@@ -911,8 +915,23 @@ fn touch(env: &Env, sid: &str, paths: &[String]) -> R<()> {
 // ---------------------------------------------------------------------------
 // Notices
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else if max_chars <= 2 {
+        s.chars().take(max_chars).collect()
+    } else {
+        let mut out: String = s.chars().take(max_chars - 2).collect();
+        out.push_str(" …");
+        out
+    }
+}
+
 /// Pending notices as one text, yields first (harness.md section 6), then
-/// `extra`. Everything returned is marked delivered.
+/// `extra`. Only notices actually included in `parts` are marked delivered;
+/// skipped notices remain `delivered_at IS NULL` for the next hook, and
+/// skipped `extra` items are persisted as `hint` notices. Budget is measured
+/// uniformly in Unicode characters (`chars().count()`).
 fn deliver(env: &Env, sid: &str, extra: Vec<String>) -> R<Option<String>> {
     let rows: Vec<(i64, String, Value)> = {
         let mut st = env.c.prepare("SELECT id, kind, body FROM notice WHERE session=?1 AND delivered_at IS NULL ORDER BY id")?;
@@ -923,28 +942,97 @@ fn deliver(env: &Env, sid: &str, extra: Vec<String>) -> R<Option<String>> {
         .collect::<rusqlite::Result<_>>()?
     };
     let mut parts: Vec<String> = Vec::new();
-    let yields: Vec<Value> = rows.iter().filter(|r| r.1 == "lease.yielded").map(|r| r.2.clone()).collect();
-    if let Some(y) = text::yielded(&yields) {
-        parts.push(y.chars().take(text::MAX_CONTEXT).collect());
-    }
-    let mut len: usize = parts.iter().map(|p| p.len()).sum();
-    let mut more = 0;
-    let others = rows.iter().filter(|r| r.1 != "lease.yielded").filter_map(|r| text::notice(&r.1, &r.2));
-    for t in others.chain(extra) {
-        if len + t.len() + 2 > text::MAX_CONTEXT {
+    let mut used_chars: usize = 0;
+    let mut delivered_ids: Vec<i64> = Vec::new();
+    let mut more: usize = 0;
+
+    let mut yield_bodies: Vec<Value> = Vec::new();
+    let mut yield_ids: Vec<i64> = Vec::new();
+    let mut yield_overflow = false;
+    for (id, kind, body) in &rows {
+        if kind != "lease.yielded" {
+            continue;
+        }
+        if yield_overflow {
             more += 1;
-        } else {
-            len += t.len() + 2;
-            parts.push(t);
+            continue;
+        }
+        let mut candidate = yield_bodies.clone();
+        candidate.push(body.clone());
+        match text::yielded(&candidate) {
+            None => {
+                // Empty/malformed yield payload: mark delivered so it does not linger.
+                delivered_ids.push(*id);
+            }
+            Some(rendered) => {
+                if yield_bodies.is_empty() || rendered.chars().count() <= text::MAX_CONTEXT {
+                    yield_bodies = candidate;
+                    yield_ids.push(*id);
+                } else {
+                    yield_overflow = true;
+                    more += 1;
+                }
+            }
         }
     }
+    if let Some(y) = text::yielded(&yield_bodies) {
+        let piece = truncate_chars(&y, text::MAX_CONTEXT);
+        used_chars += piece.chars().count();
+        parts.push(piece);
+        delivered_ids.extend(yield_ids);
+    }
+
+    for (id, kind, body) in &rows {
+        if kind == "lease.yielded" {
+            continue;
+        }
+        let Some(raw_text) = text::notice(kind, body) else {
+            delivered_ids.push(*id);
+            continue;
+        };
+        let piece = if parts.is_empty() {
+            truncate_chars(&raw_text, text::MAX_CONTEXT)
+        } else {
+            raw_text
+        };
+        let sep = if parts.is_empty() { 0 } else { 2 };
+        let plen = piece.chars().count();
+        if used_chars + sep + plen <= text::MAX_CONTEXT {
+            used_chars += sep + plen;
+            parts.push(piece);
+            delivered_ids.push(*id);
+        } else {
+            more += 1;
+        }
+    }
+
+    for raw_extra in extra {
+        if raw_extra.is_empty() {
+            continue;
+        }
+        let piece = if parts.is_empty() {
+            truncate_chars(&raw_extra, text::MAX_CONTEXT)
+        } else {
+            raw_extra
+        };
+        let sep = if parts.is_empty() { 0 } else { 2 };
+        let plen = piece.chars().count();
+        if used_chars + sep + plen <= text::MAX_CONTEXT {
+            used_chars += sep + plen;
+            parts.push(piece);
+        } else {
+            store::notice(env.c, env.now, sid, "hint", json!({ "text": piece }))?;
+            more += 1;
+        }
+    }
+
     if more > 0 {
         parts.push(format!("tcas: {more} more notices were not shown."));
     }
-    if let Some(last) = rows.last() {
+    for id in delivered_ids {
         env.c.execute(
-            "UPDATE notice SET delivered_at=?3 WHERE session=?1 AND delivered_at IS NULL AND id<=?2",
-            params![sid, last.0, env.now],
+            "UPDATE notice SET delivered_at=?3 WHERE id=?1 AND session=?2 AND delivered_at IS NULL",
+            params![id, sid, env.now],
         )?;
     }
     Ok(if parts.is_empty() { None } else { Some(parts.join("\n\n")) })

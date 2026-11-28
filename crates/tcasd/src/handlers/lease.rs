@@ -1,7 +1,7 @@
 //! `lease.*` (daemon-and-cli.md section 5, "租约").
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -90,26 +90,27 @@ struct WaitArgs {
     started_at: Option<i64>,
 }
 
+/// Checks whether the client socket was hung up or erred (`POLLHUP|POLLERR`),
+/// polling `POLLOUT` (whether the server can still send the wait reply) so
+/// macOS XNU and Linux both report `POLLHUP` on full disconnect while keeping
+/// a `SHUT_WR` half-closed client (still waiting to read its reply) alive.
 fn peer_closed(stream: &UnixStream) -> bool {
-    let mut buf = [0u8; 1];
-    if stream.set_nonblocking(true).is_err() {
-        return false;
-    }
-    let closed = match (&*stream).read(&mut buf) {
-        Ok(0) => true,
-        Ok(_) => false,
-        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
     };
-    let _ = stream.set_nonblocking(false);
-    closed
+    // SAFETY: `pfd` is a valid single pollfd struct and timeout 0 does not block.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
 }
 
 /// `lease.wait`: the response is sent when the wait ends (leases.md section 7).
+/// `d.waits()` is never held across database transactions or `git` subprocesses.
 pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> {
     let a: WaitArgs = args(req)?;
-    let mut list = d.waits();
-    let summary = list.summary();
-    let ((sid, acq, deadline, started_at, cwd, snapshot, brief_sanitized, holder_keys, turn), freed) =
+    let summary = d.waits().summary();
+    let ((sid, acq, deadline, started_at, cwd, brief_sanitized, holder_keys, turn), freed) =
         with_tx_inner_freed(d, req, summary, |env| {
             let sid = env.caller.require_session("tcas lease wait")?.to_string();
             let turn = engine::session_turn(env.c, &sid);
@@ -131,21 +132,17 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
             let (def, max) = ws.map(|w| (w.cfg.wait.default_timeout_secs, w.cfg.wait.max_timeout_secs)).unwrap_or((1800, 14400));
             let max_chars = ws.map(|w| w.cfg.brief.max_chars).unwrap_or(200);
             let brief_sanitized = a.brief.as_deref().and_then(|b| tcas_core::brief::sanitize(b, max_chars));
-            let timeout = a.timeout.unwrap_or(def).min(max) as i64;
+            let timeout_ms = tcas_sys::clock::secs_to_ms(a.timeout.unwrap_or(def).min(max));
             let started_at = a.started_at.filter(|s| *s <= env.now).unwrap_or(env.now);
+            let deadline = started_at.saturating_add(timeout_ms);
             if acq.result.outcome == Outcome::Granted && !acq.result.wanted.is_empty() {
                 env.event(
                     acq.ws.as_deref(),
                     Some(&sid),
                     "wait.granted",
-                    json!({ "paths": acq.result.wanted.iter().map(|p| p.display.clone()).collect::<Vec<_>>(), "waited_ms": env.now - started_at, "turn": turn }),
+                    json!({ "paths": acq.result.wanted.iter().map(|p| p.display.clone()).collect::<Vec<_>>(), "waited_ms": (env.now - started_at).max(0), "turn": turn }),
                 )?;
             }
-            let snapshot = if acq.result.outcome == Outcome::Denied {
-                acq.result.wanted.iter().filter(|p| !p.is_dir).map(|p| (p.clone(), waits::last_commit(d, &p.abs))).collect()
-            } else {
-                vec![]
-            };
             let holder_keys: Vec<(String, tcas_core::proto::PathRef, String)> = acq
                 .holders
                 .iter()
@@ -155,46 +152,28 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
                     (h.clone(), held.clone(), k)
                 })
                 .collect();
-            Ok((sid, acq, started_at + timeout * 1000, started_at, env.cwd.clone(), snapshot, brief_sanitized, holder_keys, turn))
+            Ok((sid, acq, deadline, started_at, env.cwd.clone(), brief_sanitized, holder_keys, turn))
         })?;
-    if !freed.is_empty() {
-        // Paths freed on the way (a clean orphan, say) are announced once this
-        // thread lets go of the waits, which `notify_freed` needs.
-        std::thread::spawn(move || notify_freed(d, freed));
-    }
+    notify_freed(d, freed);
+
     let now = tcas_sys::clock::now_ms();
+    let ws_id = acq.ws.clone().unwrap_or_default();
     let mut result = acq.result;
     if result.outcome != Outcome::Denied {
         if result.outcome == Outcome::Granted {
-            result.waited_ms = Some(now - started_at);
+            if peer_closed(stream) {
+                let newly = waits::newly_granted_from(&result);
+                waits::compensate_wait_grant(d, &ws_id, &sid, &newly);
+                return Err(Fail::new("cancelled", "the client went away"));
+            }
+            result.waited_ms = Some((now - started_at).max(0));
         }
         return Ok(serde_json::to_value(result).unwrap());
     }
-    let ws_id = acq.ws.clone().unwrap_or_default();
 
-    // Deadlock at registration: refuse (leases.md section 7).
-    let g = waits::graph_with(&list, &sid, &acq.holders);
-    if let Some(cycle) = wg::cycle_through(&g, &sid) {
-        let mut r = AcquireResult::new(Outcome::Deadlock);
-        r.session = sid.clone();
-        r.wanted = result.wanted.clone();
-        r.blockers = result.blockers.clone();
-        r.cycle = waits::describe(&list, &sid, Some((&sid, &acq.holders)), &cycle);
-        let conn = d.db();
-        store::event(
-            &conn,
-            now,
-            Some(&ws_id),
-            Some(&sid),
-            "wait.deadlock",
-            json!({ "paths": r.wanted.iter().map(|p| p.display.clone()).collect::<Vec<_>>(), "waited_ms": 0, "cycle": r.cycle, "at": "registration", "turn": turn }),
-        )?;
-        let _ = store::notice(&conn, now, &sid, "wait.deadlock", json!({ "workspace": ws_id, "result": r }));
-        return Ok(serde_json::to_value(r).unwrap());
-    }
     if now >= deadline {
         result.outcome = Outcome::Timeout;
-        result.waited_ms = Some(now - started_at);
+        result.waited_ms = Some((now - started_at).max(0));
         let conn = d.db();
         let _ = store::event(
             &conn,
@@ -202,32 +181,74 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
             Some(&ws_id),
             Some(&sid),
             "wait.timeout",
-            json!({ "paths": result.wanted.iter().map(|p| p.display.clone()).collect::<Vec<_>>(), "waited_ms": now - started_at, "turn": turn }),
+            json!({ "paths": result.wanted.iter().map(|p| p.display.clone()).collect::<Vec<_>>(), "waited_ms": (now - started_at).max(0), "turn": turn }),
         );
         let _ = store::notice(&conn, now, &sid, "wait.timeout", json!({ "workspace": ws_id, "result": result }));
         return Ok(serde_json::to_value(result).unwrap());
     }
 
+    // Snapshot HEAD commit hashes without holding `d.waits()` or `d.db()`.
+    let snapshot: Vec<_> = result
+        .wanted
+        .iter()
+        .filter(|p| !p.is_dir)
+        .map(|p| (p.clone(), waits::last_commit(d, &p.abs)))
+        .collect();
+
+    // Deadlock check and registration under `d.waits()` (pure in-memory).
     let (tx, rx) = mpsc::channel();
-    list.next_id += 1;
-    let id = list.next_id;
-    list.list.push(WaitEntry {
-        id,
-        session: sid.clone(),
-        ws: ws_id.clone(),
-        cwd,
-        inputs: a.paths.clone(),
-        wanted: result.wanted.iter().map(|p| p.display.clone()).collect(),
-        wanted_refs: result.wanted.clone(),
-        brief: a.brief.clone(),
-        started_at,
-        deadline,
-        edges: acq.holders,
-        next_change: acq.next_change,
-        snapshot,
-        tx,
-    });
-    {
+    let wanted_displays: Vec<String> = result.wanted.iter().map(|p| p.display.clone()).collect();
+    let reg = {
+        let mut list = d.waits();
+        let g = waits::graph_with(&list, &sid, &acq.holders);
+        if let Some(cycle) = wg::cycle_through(&g, &sid) {
+            Err(waits::describe(&list, &sid, Some((&sid, &acq.holders)), &cycle))
+        } else {
+            list.next_id += 1;
+            let id = list.next_id;
+            list.list.push(WaitEntry {
+                id,
+                session: sid.clone(),
+                ws: ws_id.clone(),
+                cwd,
+                inputs: a.paths.clone(),
+                wanted: wanted_displays.clone(),
+                wanted_refs: result.wanted.clone(),
+                brief: a.brief.clone(),
+                started_at,
+                deadline,
+                edges: acq.holders,
+                next_change: acq.next_change,
+                snapshot,
+                tx,
+            });
+            Ok(id)
+        }
+    };
+
+    let id = match reg {
+        Err(cycle) => {
+            let mut r = AcquireResult::new(Outcome::Deadlock);
+            r.session = sid.clone();
+            r.wanted = result.wanted.clone();
+            r.blockers = result.blockers.clone();
+            r.cycle = cycle;
+            let conn = d.db();
+            store::event(
+                &conn,
+                now,
+                Some(&ws_id),
+                Some(&sid),
+                "wait.deadlock",
+                json!({ "paths": r.wanted.iter().map(|p| p.display.clone()).collect::<Vec<_>>(), "waited_ms": 0, "cycle": r.cycle, "at": "registration", "turn": turn }),
+            )?;
+            let _ = store::notice(&conn, now, &sid, "wait.deadlock", json!({ "workspace": ws_id, "result": r }));
+            return Ok(serde_json::to_value(r).unwrap());
+        }
+        Ok(id) => id,
+    };
+
+    let db_reg: R<()> = (|| {
         let conn = d.db();
         store::event(
             &conn,
@@ -235,7 +256,7 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
             Some(&ws_id),
             Some(&sid),
             if a.started_at.is_some() { "wait.resumed" } else { "wait.started" },
-            json!({ "paths": result.wanted.iter().map(|p| p.display.clone()).collect::<Vec<_>>(), "brief": a.brief, "turn": turn }),
+            json!({ "paths": wanted_displays, "brief": a.brief, "turn": turn }),
         )?;
         let mut by_holder: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (holder, held, held_key) in &holder_keys {
@@ -262,19 +283,40 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
                 json!({ "workspace": ws_id, "by": sid, "paths": paths, "brief": brief_sanitized }),
             )?;
         }
+        Ok(())
+    })();
+    if let Err(e) = db_reg {
+        let _ = d.waits().remove(id);
+        return Err(e);
     }
-    drop(list);
     d.kick();
 
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(r) => return Ok(serde_json::to_value(r).unwrap()),
+            Ok(r) => {
+                if r.outcome == Outcome::Granted && peer_closed(stream) {
+                    let newly = waits::newly_granted_from(&r);
+                    waits::compensate_wait_grant(d, &ws_id, &sid, &newly);
+                    let now = tcas_sys::clock::now_ms();
+                    let conn = d.db();
+                    let _ = store::event(
+                        &conn,
+                        now,
+                        Some(&ws_id),
+                        Some(&sid),
+                        "wait.cancelled",
+                        json!({ "paths": wanted_displays, "waited_ms": (now - started_at).max(0) }),
+                    );
+                    return Err(Fail::new("cancelled", "the client went away"));
+                }
+                return Ok(serde_json::to_value(r).unwrap());
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Fail::new("retry", "the wait was dropped; register it again")),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if peer_closed(stream) {
-                    let mut list = d.waits();
-                    if let Some(w) = list.remove(id) {
-                        let now = tcas_sys::clock::now_ms();
+                    let removed = d.waits().remove(id);
+                    let now = tcas_sys::clock::now_ms();
+                    if let Some(w) = removed {
                         let conn = d.db();
                         let _ = store::event(
                             &conn,
@@ -282,7 +324,21 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
                             Some(&w.ws),
                             Some(&w.session),
                             "wait.cancelled",
-                            json!({ "paths": w.wanted, "waited_ms": now - w.started_at }),
+                            json!({ "paths": w.wanted, "waited_ms": (now - w.started_at).max(0) }),
+                        );
+                    } else if let Ok(r) = rx.try_recv()
+                        && r.outcome == Outcome::Granted
+                    {
+                        let newly = waits::newly_granted_from(&r);
+                        waits::compensate_wait_grant(d, &ws_id, &sid, &newly);
+                        let conn = d.db();
+                        let _ = store::event(
+                            &conn,
+                            now,
+                            Some(&ws_id),
+                            Some(&sid),
+                            "wait.cancelled",
+                            json!({ "paths": wanted_displays, "waited_ms": (now - started_at).max(0) }),
                         );
                     }
                     return Err(Fail::new("cancelled", "the client went away"));
@@ -298,6 +354,22 @@ struct ReleaseArgs {
     paths: Vec<String>,
     all: bool,
     force: bool,
+}
+
+fn select_by_kind<'a>(
+    candidates: Vec<&'a LeaseRow>,
+    r_is_dir: bool,
+    input: &str,
+) -> Vec<&'a LeaseRow> {
+    if input.ends_with('/') && candidates.iter().any(|l| l.is_prefix) {
+        candidates.into_iter().filter(|l| l.is_prefix).collect()
+    } else if candidates.iter().any(|l| l.is_prefix == r_is_dir) {
+        candidates.into_iter().filter(|l| l.is_prefix == r_is_dir).collect()
+    } else if input.ends_with('/') {
+        candidates.into_iter().filter(|l| l.is_prefix).collect()
+    } else {
+        candidates
+    }
 }
 
 pub fn release(env: &mut Env, req: &Request) -> R<Value> {
@@ -323,10 +395,10 @@ pub fn release(env: &mut Env, req: &Request) -> R<Value> {
             }
         }
     }
-    let is_dirty = |l: &LeaseRow| dirty.contains(&(l.workspace.clone(), l.root.clone(), l.path_key.clone()));
-    let mut gone: HashSet<(String, String, String)> = HashSet::new();
-    let drop_lease = |env: &Env, l: &LeaseRow, gone: &mut HashSet<(String, String, String)>| -> R<bool> {
-        if gone.insert((l.workspace.clone(), l.root.clone(), l.path_key.clone())) {
+    let is_dirty = |l: &LeaseRow| !l.is_prefix && dirty.contains(&(l.workspace.clone(), l.root.clone(), l.path_key.clone()));
+    let mut gone: HashSet<(String, String, String, bool)> = HashSet::new();
+    let drop_lease = |env: &Env, l: &LeaseRow, gone: &mut HashSet<(String, String, String, bool)>| -> R<bool> {
+        if gone.insert((l.workspace.clone(), l.root.clone(), l.path_key.clone(), l.is_prefix)) {
             engine::release(env, l, "released", None)?;
             return Ok(true);
         }
@@ -351,8 +423,9 @@ pub fn release(env: &mut Env, req: &Request) -> R<Value> {
             continue;
         };
         let ws = env.world.ws(&m.ws).cloned().ok_or_else(|| Fail::bad("workspace vanished"))?;
-        let exact: Vec<&LeaseRow> =
+        let candidates: Vec<&LeaseRow> =
             mine.iter().filter(|l| l.workspace == m.ws && l.root == m.root && l.path_key == m.key).collect();
+        let exact = select_by_kind(candidates, r.is_dir, input);
         if exact.is_empty() {
             if !a.all {
                 res.not_held.push(ws.display(&m.root, &m.rel, r.is_dir));
@@ -403,16 +476,16 @@ fn force_release(env: &mut Env, paths: &[String]) -> R<Value> {
             continue;
         };
         let ws = env.world.ws(&m.ws).cloned().ok_or_else(|| Fail::bad("workspace vanished"))?;
-        let found: Vec<LeaseRow> = store::leases_ws(env.c, &m.ws)?
-            .into_iter()
-            .filter(|l| l.root == m.root && l.path_key == m.key)
-            .collect();
+        let all_ws = store::leases_ws(env.c, &m.ws)?;
+        let candidates: Vec<&LeaseRow> =
+            all_ws.iter().filter(|l| l.root == m.root && l.path_key == m.key).collect();
+        let found = select_by_kind(candidates, r.is_dir, input);
         if found.is_empty() {
             res.not_held.push(ws.display(&m.root, &m.rel, r.is_dir));
         }
         for l in found {
-            let dirty = !l.is_prefix && engine::dirty_of(env, &ws, &[&l]).contains(&(l.root.clone(), l.path_key.clone()));
-            engine::release(env, &l, "forced", Some("user"))?;
+            let dirty = !l.is_prefix && engine::dirty_of(env, &ws, &[l]).contains(&(l.root.clone(), l.path_key.clone()));
+            engine::release(env, l, "forced", Some("user"))?;
             env.notice(
                 &l.session,
                 "lease.revoked",
@@ -552,9 +625,11 @@ pub fn transfer(env: &mut Env, req: &Request) -> R<Value> {
     if to.state == "ended" {
         return Err(Fail::refused(format!("session {} has ended", to.id)));
     }
-    let mut moved = Vec::new();
     let mut not_held = Vec::new();
     let mut unmanaged = Vec::new();
+    let mut plan: Vec<LeaseRow> = Vec::new();
+    let mut planned_keys: HashSet<(String, String, String, bool)> = HashSet::new();
+
     for input in &a.paths {
         let r = env.resolve(input);
         let Some(m) = r.managed.clone() else {
@@ -562,40 +637,156 @@ pub fn transfer(env: &mut Env, req: &Request) -> R<Value> {
             continue;
         };
         let ws = env.world.ws(&m.ws).cloned().ok_or_else(|| Fail::bad("workspace vanished"))?;
-        let found: Vec<LeaseRow> = store::leases_ws(env.c, &m.ws)?
-            .into_iter()
-            .filter(|l| l.root == m.root && l.path_key == m.key)
-            .collect();
+        let all_ws = store::leases_ws(env.c, &m.ws)?;
+        let candidates: Vec<&LeaseRow> =
+            all_ws.iter().filter(|l| l.root == m.root && l.path_key == m.key).collect();
+        let found = select_by_kind(candidates, r.is_dir, input);
         if found.is_empty() {
             not_held.push(ws.display(&m.root, &m.rel, r.is_dir));
+            continue;
         }
         for l in found {
             if l.session == to.id {
                 continue;
             }
-            if let Some(since) = l.stalled_at {
-                env.event(
-                    Some(&l.workspace),
-                    Some(&l.session),
-                    "lease.unstalled",
-                    json!({ "root": l.root, "path": l.path, "stalled_ms": (env.now - since).max(0), "reason": "transferred" }),
-                )?;
+            if planned_keys.insert((l.workspace.clone(), l.root.clone(), l.path_key.clone(), l.is_prefix)) {
+                plan.push(l.clone());
             }
-            env.c.execute(
-                "UPDATE lease SET session=?4, state='active', touched_at=?5, edited_at=NULL, stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3",
-                params![l.workspace, l.root, l.path_key, to.id, env.now],
-            )?;
-            let disp = ws.display(&l.root, &l.path, l.is_prefix);
-            env.event(
-                Some(&l.workspace),
-                Some(&to.id),
-                "lease.transferred",
-                json!({ "root": l.root, "path": l.path, "from": l.session, "to": to.id, "was": if l.state == LeaseState::Orphaned { "orphaned" } else { "active" } }),
-            )?;
-            env.notice(&l.session, "lease.transferred_away", json!({ "workspace": ws.row.id, "path": disp, "to": to.id }))?;
-            env.notice(&to.id, "lease.transferred_to_you", json!({ "workspace": ws.row.id, "path": disp, "from": l.session }))?;
-            moved.push(json!({ "path": ws.path_ref(&l.root, &l.path, l.is_prefix), "from": l.session }));
+            // Moving a directory lease moves the holder's sub-leases under it
+            // together so parent and child leases never split across sessions.
+            if l.is_prefix {
+                for child in &all_ws {
+                    if child.session == l.session
+                        && child.root == l.root
+                        && relpath::contains(&l.path_key, &child.path_key)
+                        && planned_keys.insert((
+                            child.workspace.clone(),
+                            child.root.clone(),
+                            child.path_key.clone(),
+                            child.is_prefix,
+                        ))
+                    {
+                        plan.push(child.clone());
+                    }
+                }
+            }
         }
     }
+
+    // Verify mutual exclusion invariants before mutating any row:
+    // 1. A lease cannot be separated from an enclosing directory lease still
+    //    retained by its current holder.
+    // 2. After transfer, `to.id` must not overlap with any remaining lease of
+    //    another session.
+    for l in &plan {
+        let ws = env.world.ws(&l.workspace).cloned().ok_or_else(|| Fail::bad("workspace vanished"))?;
+        for other in store::leases_ws(env.c, &l.workspace)? {
+            if other.root != l.root {
+                continue;
+            }
+            if planned_keys.contains(&(
+                other.workspace.clone(),
+                other.root.clone(),
+                other.path_key.clone(),
+                other.is_prefix,
+            )) {
+                continue;
+            }
+            if other.session == l.session && other.is_prefix && relpath::contains(&other.path_key, &l.path_key) {
+                let child_disp = ws.display(&l.root, &l.path, l.is_prefix);
+                let dir_disp = ws.display(&other.root, &other.path, true);
+                return Err(Fail::refused(format!(
+                    "cannot transfer {child_disp} while {} still holds enclosing directory {dir_disp}; transfer {dir_disp} instead",
+                    tcas_core::human::short_session(&l.session)
+                )));
+            }
+            if other.session != to.id
+                && relpath::intersects(&other.path_key, other.is_prefix, &l.path_key, l.is_prefix)
+            {
+                let child_disp = ws.display(&l.root, &l.path, l.is_prefix);
+                let other_disp = ws.display(&other.root, &other.path, other.is_prefix);
+                return Err(Fail::refused(format!(
+                    "cannot transfer {child_disp} to {}: overlaps {other_disp} held by {}",
+                    tcas_core::human::short_session(&to.id),
+                    tcas_core::human::short_session(&other.session)
+                )));
+            }
+        }
+    }
+
+    let mut moved = Vec::new();
+    for l in plan {
+        let ws = env.world.ws(&l.workspace).cloned().ok_or_else(|| Fail::bad("workspace vanished"))?;
+        if let Some(since) = l.stalled_at {
+            env.event(
+                Some(&l.workspace),
+                Some(&l.session),
+                "lease.unstalled",
+                json!({ "root": l.root, "path": l.path, "stalled_ms": (env.now - since).max(0), "reason": "transferred" }),
+            )?;
+        }
+        engine::clear_holder_hints(env.c, &l.workspace, &l.root, &l.path_key, &l.session, l.is_prefix)?;
+        env.c.execute(
+            "UPDATE lease SET session=?4, state='active', touched_at=?5, edited_at=NULL, stalled_at=NULL \
+             WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?6",
+            params![l.workspace, l.root, l.path_key, to.id, env.now, l.is_prefix as i64],
+        )?;
+        let disp = ws.display(&l.root, &l.path, l.is_prefix);
+        env.event(
+            Some(&l.workspace),
+            Some(&to.id),
+            "lease.transferred",
+            json!({
+                "root": l.root,
+                "path": l.path,
+                "is_prefix": l.is_prefix,
+                "from": l.session,
+                "to": to.id,
+                "was": if l.state == LeaseState::Orphaned { "orphaned" } else { "active" },
+            }),
+        )?;
+        env.notice(&l.session, "lease.transferred_away", json!({ "workspace": ws.row.id, "path": disp, "to": to.id }))?;
+        env.notice(&to.id, "lease.transferred_to_you", json!({ "workspace": ws.row.id, "path": disp, "from": l.session }))?;
+        moved.push(json!({ "path": ws.path_ref(&l.root, &l.path, l.is_prefix), "from": l.session }));
+    }
     Ok(json!({ "to": to.id, "moved": moved, "not_held": not_held, "unmanaged": unmanaged }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::peer_closed;
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn peer_closed_distinguishes_half_close_from_disconnect() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let (client, server) = UnixStream::pair().unwrap();
+        assert!(!peer_closed(&server));
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(!peer_closed(&server), "half-closed socketpair must not look disconnected");
+        drop(client);
+        assert!(peer_closed(&server), "dropped socketpair must report POLLHUP");
+
+        // Also verify `UnixListener::accept` sockets (which behave differently from
+        // `socketpair` on macOS XNU when `events == 0`).
+        let dir = std::path::Path::new("/tmp")
+            .join(format!("tcas-poll-test-{}-{}", std::process::id(), tcas_sys::clock::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let mut cli = UnixStream::connect(&sock).unwrap();
+        let (mut srv, _) = listener.accept().unwrap();
+        cli.write_all(b"ping\n").unwrap();
+        let mut buf = [0u8; 5];
+        srv.read_exact(&mut buf).unwrap();
+        assert!(!peer_closed(&srv));
+        cli.shutdown(Shutdown::Write).unwrap();
+        assert!(!peer_closed(&srv), "accepted socket with SHUT_WR client must stay open");
+        drop(cli);
+        assert!(peer_closed(&srv), "accepted socket with closed client must report POLLHUP");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -39,10 +39,12 @@ pub struct Env<'a> {
     pub agent: Option<String>,
     pub cwd: PathBuf,
     /// Sessions waiting, with the paths they wait for (a snapshot taken
-    /// before the database lock; waits are always locked first).
+    /// before the database lock; `d.waits()` is never held across DB/git I/O).
     pub waiting: HashMap<String, Vec<String>>,
     /// Leases released in this transaction that may trigger `lease.freed`.
     pub freed: std::cell::RefCell<Vec<Freed>>,
+    /// In-memory reconcile window updates staged until `tx.commit()` succeeds.
+    pub win_ops: std::cell::RefCell<Vec<crate::reconcile::WinOp>>,
 }
 
 static NEXT_REQ: AtomicU64 = AtomicU64::new(1);
@@ -94,8 +96,24 @@ impl Env<'_> {
 
 pub fn limits(ws: &Ws) -> Limits {
     Limits {
-        explicit_idle_ms: ws.cfg.lease.explicit_idle_secs as i64 * 1000,
-        waited_grace_ms: ws.cfg.lease.waited_grace_secs as i64 * 1000,
+        explicit_idle_ms: tcas_sys::clock::secs_to_ms(ws.cfg.lease.explicit_idle_secs),
+        waited_grace_ms: tcas_sys::clock::secs_to_ms(ws.cfg.lease.waited_grace_secs),
+    }
+}
+
+/// Whether lease `l` belongs to or spans checkout `(root, checkout_key)`
+/// (excluding files/dirs inside deeper nested checkouts, except enclosing
+/// directory leases).
+pub fn lease_in_checkout(l: &LeaseRow, root: &str, checkout_key: &str, ci: bool) -> bool {
+    if l.root != root {
+        return false;
+    }
+    if l.is_prefix && relpath::contains(&l.path_key, checkout_key) {
+        return true;
+    }
+    match &l.repo {
+        Some(r) => relpath::key(r, ci) == checkout_key,
+        None => l.is_prefix && relpath::contains(checkout_key, &l.path_key),
     }
 }
 
@@ -178,7 +196,7 @@ impl Ctx {
 
     pub fn holder(&self, ws: &Ws, l: &LeaseRow, now: i64) -> HolderFacts {
         let s = self.sessions.get(&l.session);
-        let window = ws.cfg.bash.background_window_secs as i64 * 1000;
+        let window = tcas_sys::clock::secs_to_ms(ws.cfg.bash.background_window_secs);
         HolderFacts {
             ended: s.is_none_or(|s| s.state == "ended"),
             turn_ended: s.is_some_and(|s| s.state == "idle"),
@@ -250,14 +268,14 @@ pub fn lease_view(env: &Env, ws: &Ws, l: &LeaseRow, ctx: &Ctx, dirty: Option<boo
     };
     let holder_state = s.map(|s| s.state.clone()).unwrap_or_else(|| "ended".into());
     let idle_ms = s.map(|s| env.now - s.last_seen_at).unwrap_or(0);
-    let window = ws.cfg.bash.background_window_secs as i64 * 1000;
+    let window = tcas_sys::clock::secs_to_ms(ws.cfg.bash.background_window_secs);
     let has_call = ctx.calls.get(&l.session).is_some_and(|cs| {
         cs.iter().any(|c| c.kind == "edit" || !c.background || env.now - c.opened_at < window)
     });
     let stalled = dirty == Some(true)
         && l.state == LeaseState::Active
         && holder_state != "ended"
-        && idle_ms > ws.cfg.lease.stalled_after_secs as i64 * 1000
+        && idle_ms > tcas_sys::clock::secs_to_ms(ws.cfg.lease.stalled_after_secs)
         && !has_call
         && !env.waiting.contains_key(&l.session);
     let v = lease::verdict(&facts(l), &ctx.holder(ws, l, env.now), env.now, &limits(ws));
@@ -297,6 +315,30 @@ pub fn release(env: &Env, l: &LeaseRow, reason: &str, by: Option<&str>) -> R<()>
     release_with_commit(env, l, reason, by, None)
 }
 
+/// Removes `read_hint` and `wait_notified` entries associated with `holder`
+/// on `(workspace, root, path_key)` (and beneath it when `is_prefix` is true).
+pub fn clear_holder_hints(
+    c: &Connection,
+    workspace: &str,
+    root: &str,
+    path_key: &str,
+    holder: &str,
+    is_prefix: bool,
+) -> rusqlite::Result<()> {
+    let under = if is_prefix { 1 } else { 0 };
+    c.execute(
+        "DELETE FROM read_hint WHERE workspace=?1 AND root=?2 AND holder=?4 \
+         AND (path_key=?3 OR (?5 AND (?3 = '' OR substr(path_key, 1, length(?3) + 1) = ?3 || '/')))",
+        params![workspace, root, path_key, holder, under],
+    )?;
+    c.execute(
+        "DELETE FROM wait_notified WHERE workspace=?1 AND root=?2 AND holder=?4 \
+         AND (path_key=?3 OR (?5 AND (?3 = '' OR substr(path_key, 1, length(?3) + 1) = ?3 || '/')))",
+        params![workspace, root, path_key, holder, under],
+    )?;
+    Ok(())
+}
+
 pub fn release_with_commit(env: &Env, l: &LeaseRow, reason: &str, by: Option<&str>, commit: Option<&str>) -> R<()> {
     if let Some(since) = l.stalled_at {
         env.event(
@@ -309,17 +351,7 @@ pub fn release_with_commit(env: &Env, l: &LeaseRow, reason: &str, by: Option<&st
     store::delete_lease(env.c, l)?;
     // Hints about this lease go with it; for a directory, those about the
     // files under it too (they were given while it covered them).
-    let under = if l.is_prefix { 1 } else { 0 };
-    env.c.execute(
-        "DELETE FROM read_hint WHERE workspace=?1 AND root=?2 AND holder=?4 \
-         AND (path_key=?3 OR (?5 AND substr(path_key, 1, length(?3) + 1) = ?3 || '/'))",
-        params![l.workspace, l.root, l.path_key, l.session, under],
-    )?;
-    env.c.execute(
-        "DELETE FROM wait_notified WHERE workspace=?1 AND root=?2 AND holder=?4 \
-         AND (path_key=?3 OR (?5 AND substr(path_key, 1, length(?3) + 1) = ?3 || '/'))",
-        params![l.workspace, l.root, l.path_key, l.session, under],
-    )?;
+    clear_holder_hints(env.c, &l.workspace, &l.root, &l.path_key, &l.session, l.is_prefix)?;
     let turn = session_turn(env.c, &l.session);
     let mut p = json!({
         "root": l.root,
@@ -383,13 +415,9 @@ fn yield_reason(why: Why) -> &'static str {
     }
 }
 
-/// Session end (leases.md section 6, "会话结束").
-pub fn end_session(env: &Env, sid: &str, reason: &str) -> R<()> {
-    env.c.execute("DELETE FROM open_call WHERE session=?1", [sid])?;
-    crate::reconcile::drop_session(env.d, sid);
-    let leases = store::leases_session(env.c, sid)?;
+fn cleanup_session_leases(env: &Env, sid: &str, leases: &[LeaseRow]) -> R<()> {
     let mut by_ws: BTreeMap<String, Vec<&LeaseRow>> = BTreeMap::new();
-    for l in &leases {
+    for l in leases {
         by_ws.entry(l.workspace.clone()).or_default().push(l);
     }
     for (wid, ls) in by_ws {
@@ -413,13 +441,22 @@ pub fn end_session(env: &Env, sid: &str, reason: &str) -> R<()> {
                     )?;
                 }
                 env.c.execute(
-                    "UPDATE lease SET state='orphaned', stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3",
+                    "UPDATE lease SET state='orphaned', stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=0",
                     params![l.workspace, l.root, l.path_key],
                 )?;
                 env.event(Some(&l.workspace), Some(sid), "lease.orphaned", json!({ "root": l.root, "path": l.path }))?;
             }
         }
     }
+    Ok(())
+}
+
+/// Session end (leases.md section 6, "会话结束").
+pub fn end_session(env: &Env, sid: &str, reason: &str) -> R<()> {
+    env.c.execute("DELETE FROM open_call WHERE session=?1", [sid])?;
+    crate::reconcile::drop_session(env, sid);
+    let leases = store::leases_session(env.c, sid)?;
+    cleanup_session_leases(env, sid, &leases)?;
     env.c.execute("UPDATE session SET state='ended', ended_at=?2 WHERE id=?1", params![sid, env.now])?;
     env.c.execute("DELETE FROM interest WHERE session=?1", [sid])?;
     env.c.execute("DELETE FROM session_ws WHERE session=?1", [sid])?;
@@ -427,6 +464,26 @@ pub fn end_session(env: &Env, sid: &str, reason: &str) -> R<()> {
     env.c.execute("DELETE FROM wait_notified WHERE waiter=?1 OR holder=?1", [sid])?;
     env.event(None, Some(sid), "session.ended", json!({ "reason": reason }))?;
     Ok(())
+}
+
+/// Reclaims `active` leases and session auxiliary rows left behind when a
+/// `/clear`-ended session never received a replacement `session_start`.
+pub fn expire_ended_session_active_leases(env: &Env, sid: &str) -> R<bool> {
+    let active: Vec<LeaseRow> = store::leases_session(env.c, sid)?
+        .into_iter()
+        .filter(|l| l.state == LeaseState::Active)
+        .collect();
+    let had_active = !active.is_empty();
+    if had_active {
+        cleanup_session_leases(env, sid, &active)?;
+    }
+    env.c.execute("DELETE FROM open_call WHERE session=?1", [sid])?;
+    crate::reconcile::drop_session(env, sid);
+    env.c.execute("DELETE FROM interest WHERE session=?1", [sid])?;
+    env.c.execute("DELETE FROM session_ws WHERE session=?1", [sid])?;
+    env.c.execute("DELETE FROM read_hint WHERE session=?1 OR holder=?1", [sid])?;
+    env.c.execute("DELETE FROM wait_notified WHERE waiter=?1 OR holder=?1", [sid])?;
+    Ok(had_active)
 }
 
 /// Synchronizes `stalled_at` and emits `lease.stalled` / `lease.unstalled`
@@ -439,8 +496,8 @@ pub fn sync_stalled(env: &Env, ws: &Ws) -> R<()> {
         return Ok(());
     }
     let ctx = Ctx::load(env.c)?;
-    let threshold_ms = ws.cfg.lease.stalled_after_secs as i64 * 1000;
-    let window = ws.cfg.bash.background_window_secs as i64 * 1000;
+    let threshold_ms = tcas_sys::clock::secs_to_ms(ws.cfg.lease.stalled_after_secs);
+    let window = tcas_sys::clock::secs_to_ms(ws.cfg.bash.background_window_secs);
     let mut candidates: Vec<&LeaseRow> = Vec::new();
     for l in &leases {
         if l.is_prefix || l.repo.is_none() {
@@ -481,10 +538,10 @@ pub fn sync_stalled(env: &Env, ws: &Ws) -> R<()> {
             && !env.waiting.contains_key(&l.session);
         match (l.stalled_at, stalled_now) {
             (None, true) => {
-                let last_seen = s.map(|s| s.last_seen_at).unwrap_or(env.now - threshold_ms);
-                let since = (last_seen + threshold_ms).min(env.now);
+                let last_seen = s.map(|s| s.last_seen_at).unwrap_or_else(|| env.now.saturating_sub(threshold_ms));
+                let since = last_seen.saturating_add(threshold_ms).min(env.now);
                 env.c.execute(
-                    "UPDATE lease SET stalled_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3",
+                    "UPDATE lease SET stalled_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=0",
                     params![l.workspace, l.root, l.path_key, since],
                 )?;
                 env.event(
@@ -496,7 +553,7 @@ pub fn sync_stalled(env: &Env, ws: &Ws) -> R<()> {
             }
             (Some(since), false) => {
                 env.c.execute(
-                    "UPDATE lease SET stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3",
+                    "UPDATE lease SET stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=0",
                     params![l.workspace, l.root, l.path_key],
                 )?;
                 let reason = if !is_dirty { "clean" } else { "active" };
@@ -535,7 +592,7 @@ pub fn mark_edited(env: &Env, sid: &str, paths: &[String], via: &str) -> R<()> {
             continue;
         }
         env.c.execute(
-            "UPDATE lease SET edited_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3",
+            "UPDATE lease SET edited_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=0",
             params![l.workspace, l.root, l.path_key, env.now],
         )?;
         if !l.source.is_implicit() {
@@ -595,6 +652,14 @@ pub fn acquire(env: &Env, req: &AcqReq) -> R<Acq> {
         let r = env.resolve(input);
         match r.managed.clone() {
             Some(m) => {
+                if managed.iter().any(|(r2, m2)| m2.ws == m.ws && m2.root == m.root && m2.key == m.key && r2.is_dir != r.is_dir) {
+                    acq.result.outcome = Outcome::Refused;
+                    acq.result.refusal = Some(format!(
+                        "{} cannot be requested as both a file and a directory at the same time.",
+                        m.rel
+                    ));
+                    return Ok(acq);
+                }
                 if !managed.iter().any(|(r2, m2)| m2.ws == m.ws && m2.root == m.root && m2.key == m.key && r2.is_dir == r.is_dir) {
                     managed.push((r, m));
                 }
@@ -661,6 +726,23 @@ pub fn acquire(env: &Env, req: &AcqReq) -> R<Acq> {
     }
 
     let leases = store::leases_ws(env.c, &ws_id)?;
+    // Refuse acquiring a non-existent directory path (`foo/`) when this session
+    // already holds a file lease at the same `path_key` (`foo`), preventing a
+    // trailing-slash typo on a deleted/uncreated path from splitting or masking
+    // the file lease.
+    for (r, m) in &managed {
+        if r.is_dir
+            && !Path::new(&r.abs).is_dir()
+            && leases.iter().any(|l| l.session == req.session && l.root == m.root && l.path_key == m.key && !l.is_prefix)
+        {
+            acq.result.outcome = Outcome::Refused;
+            acq.result.refusal = Some(format!(
+                "{} is already leased as a file by this session; release or commit the file before requesting it as a directory.",
+                ws.display(&m.root, &m.rel, false)
+            ));
+            return Ok(acq);
+        }
+    }
     let held: Vec<Held> = leases
         .iter()
         .map(|l| Held {
@@ -701,12 +783,12 @@ pub fn acquire(env: &Env, req: &AcqReq) -> R<Acq> {
                 let dirty_v = if l.is_prefix || l.repo.is_none() { None } else { Some(is_dirty(b.lease)) };
                 let mut view = lease_view(env, ws, l, &ctx, dirty_v);
                 if view.stalled && l.stalled_at.is_none() {
-                    let threshold_ms = ws.cfg.lease.stalled_after_secs as i64 * 1000;
-                    let last_seen = ctx.sessions.get(&l.session).map(|s| s.last_seen_at).unwrap_or(env.now - threshold_ms);
-                    let since = (last_seen + threshold_ms).min(env.now);
+                    let threshold_ms = tcas_sys::clock::secs_to_ms(ws.cfg.lease.stalled_after_secs);
+                    let last_seen = ctx.sessions.get(&l.session).map(|s| s.last_seen_at).unwrap_or_else(|| env.now.saturating_sub(threshold_ms));
+                    let since = last_seen.saturating_add(threshold_ms).min(env.now);
                     env.c.execute(
-                        "UPDATE lease SET stalled_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3",
-                        params![l.workspace, l.root, l.path_key, since],
+                        "UPDATE lease SET stalled_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
+                        params![l.workspace, l.root, l.path_key, since, l.is_prefix as i64],
                     )?;
                     env.event(
                         Some(&l.workspace),
@@ -799,9 +881,11 @@ pub fn acquire(env: &Env, req: &AcqReq) -> R<Acq> {
             Some(li) => {
                 let l = &leases[li];
                 let exact = l.path_key == m.key && l.is_prefix == r.is_dir;
-                if l.is_prefix && !r.is_dir && !exact && req.source.is_implicit() {
+                let same_key_file_under_dir = l.is_prefix && !r.is_dir && l.path_key == m.key;
+                if l.is_prefix && !r.is_dir && !exact && (req.source.is_implicit() || same_key_file_under_dir) {
                     // A file changed under the session's own directory lease
-                    // gets its own file lease (leases.md section 4).
+                    // (or a file replacing a directory of the same path) gets
+                    // its own non-prefix file lease (leases.md section 4).
                     let row = LeaseRow {
                         workspace: ws_id.clone(),
                         root: m.root.clone(),
@@ -812,7 +896,7 @@ pub fn acquire(env: &Env, req: &AcqReq) -> R<Acq> {
                         session: req.session.to_string(),
                         state: LeaseState::Active,
                         source: req.source,
-                        brief: None,
+                        brief: if same_key_file_under_dir { brief.clone() } else { None },
                         acquired_at: env.now,
                         touched_at: env.now,
                         committed_at: None,
@@ -835,6 +919,9 @@ pub fn acquire(env: &Env, req: &AcqReq) -> R<Acq> {
                             "turn": req_turn,
                         }),
                     )?;
+                    if same_key_file_under_dir && m.repo.is_some() {
+                        new_files.push((acq.result.granted.len(), row));
+                    }
                 }
                 let mut source = l.source;
                 let upgraded = exact && matches!(req.source, Source::Cli | Source::Grant) && !l.source.is_explicit();
@@ -850,8 +937,18 @@ pub fn acquire(env: &Env, req: &AcqReq) -> R<Acq> {
                 env.c.execute(
                     "UPDATE lease SET touched_at=?4, source=?5, brief=?6, edited_at=?7, \
                      committed_at=CASE WHEN ?8 THEN NULL ELSE committed_at END \
-                     WHERE workspace=?1 AND root=?2 AND path_key=?3",
-                    params![l.workspace, l.root, l.path_key, env.now, source.as_str(), new_brief, new_edited_at, reacquired],
+                     WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?9",
+                    params![
+                        l.workspace,
+                        l.root,
+                        l.path_key,
+                        env.now,
+                        source.as_str(),
+                        new_brief,
+                        new_edited_at,
+                        reacquired,
+                        l.is_prefix as i64
+                    ],
                 )?;
                 // Using a file under the session's own directory lease uses the
                 // directory too (leases.md section 6, "用到").
@@ -859,11 +956,11 @@ pub fn acquire(env: &Env, req: &AcqReq) -> R<Acq> {
                     o.session == req.session
                         && o.is_prefix
                         && o.root == m.root
-                        && o.path_key != l.path_key
+                        && !(o.path_key == l.path_key && o.is_prefix == l.is_prefix)
                         && relpath::contains(&o.path_key, &m.key)
                 }) {
                     env.c.execute(
-                        "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3",
+                        "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=1",
                         params![o.workspace, o.root, o.path_key, env.now],
                     )?;
                 }
@@ -896,7 +993,7 @@ pub fn acquire(env: &Env, req: &AcqReq) -> R<Acq> {
                 }
                 acq.result.granted.push(Granted {
                     path: pr,
-                    renewed: !upgraded,
+                    renewed: !(upgraded || same_key_file_under_dir),
                     files: dir_files.get(&wi).copied(),
                     foreign_changes: false,
                     changed_in: None,

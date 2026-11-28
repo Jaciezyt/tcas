@@ -137,21 +137,42 @@ pub fn discover(
 
 /// The checkout owning `abs`: the nearest directory at or above `start`
 /// (inside `root`) that holds `.git`. Returns it relative to the root.
-pub fn owning(root: &str, start: &str) -> Option<String> {
+pub fn owning(root: &str, start: &str, ci: bool) -> Option<String> {
     let mut cur = PathBuf::from(start);
     loop {
         let s = cur.to_string_lossy().into_owned();
-        if s.len() < root.len() {
+        if !abspath::contains(root, &s, ci) {
             return None;
         }
         if cur.join(".git").exists() || std::fs::symlink_metadata(cur.join(".git")).is_ok() {
             return Some(abspath::relative(root, &s));
         }
-        if s.len() == root.len() {
+        if abspath::contains(&s, root, ci) {
             return None;
         }
         if !cur.pop() {
             return None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owning_handles_unicode_case_fold_length_changes() {
+        let base = Path::new("/tmp").join(format!("tcas-owning-{}-{}", std::process::id(), tcas_sys::clock::now_ms()));
+        // "İ" (2 UTF-8 bytes) folds to "i\u{307}" (3 UTF-8 bytes), so byte length
+        // of folded vs unfolded root differs.
+        let repo_dir = base.join("İ");
+        let sub_dir = repo_dir.join("sub");
+        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let root_folded = format!("{}/i\u{307}", base.to_string_lossy());
+        let start_unfolded = sub_dir.to_string_lossy().into_owned();
+        assert_eq!(owning(&root_folded, &start_unfolded, true).as_deref(), Some(""));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -201,7 +201,7 @@ fn branch_changes_are_reported() {
     git(&app, &["switch", "-q", "main"]);
     a.bash("true");
     let c = b.post_other().context();
-    assert!(c.contains("the branch of") && c.contains("to main"), "{c}");
+    assert!(c.contains("the branch of") && c.contains("to \"main\""), "{c}");
 
     // A script the guard cannot read: B is told once, with A as the cause.
     let sw = t.root.join("sw.sh");
@@ -210,7 +210,7 @@ fn branch_changes_are_reported() {
     assert_eq!(r.code(), 0, "{}", r.output());
     let c = b.post_other().context();
     assert_eq!(c.matches("the branch of").count(), 1, "{c}");
-    assert!(c.contains("by claude:aaaa…") && c.contains("to other"), "{c}");
+    assert!(c.contains("by claude:aaaa…") && c.contains("to \"other\""), "{c}");
 
     // `tcas status` records `branch_changed_at` and shows `(branch changed ... ago)`.
     let st = a.tcas(&["--json", "status"]).json();

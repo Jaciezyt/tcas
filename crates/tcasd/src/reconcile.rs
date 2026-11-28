@@ -78,6 +78,89 @@ pub struct Windows {
     discovered: HashMap<String, i64>,
 }
 
+/// Staged mutation of [`Windows`], applied only after the enclosing SQLite
+/// transaction commits successfully.
+#[derive(Debug, Clone)]
+pub enum WinOp {
+    Discovered(String, i64),
+    InvalidateDiscovered(String),
+    Open { key: (String, String), win: Window, now: i64 },
+    ToBackground { sid: String, call_id: String, task: String },
+    PromoteForeground { sid: String },
+    Update { key: (String, String), win: Window },
+    Close { key: (String, String), recent: (String, i64, i64) },
+    Edited { sid: String, paths: Vec<String>, now: i64 },
+    DropSession { sid: String },
+}
+
+pub fn commit_ops(d: &Daemon, ops: Vec<WinOp>) {
+    if ops.is_empty() {
+        return;
+    }
+    let mut w = d.windows();
+    for op in ops {
+        match op {
+            WinOp::Discovered(id, now) => {
+                w.discovered.insert(id, now);
+            }
+            WinOp::InvalidateDiscovered(id) => {
+                w.discovered.remove(&id);
+            }
+            WinOp::Open { key, win, now } => {
+                w.prune(now);
+                w.open.insert(key, win);
+            }
+            WinOp::ToBackground { sid, call_id, task } => {
+                if let Some(mut win) = w.open.remove(&(sid.clone(), call_id)) {
+                    win.background = true;
+                    w.open.insert((sid, format!("bg:{task}")), win);
+                }
+            }
+            WinOp::PromoteForeground { sid } => {
+                let keys: Vec<String> = w
+                    .open
+                    .iter()
+                    .filter(|((s, k), win)| *s == sid && !k.starts_with("bg:") && win.agent.is_none())
+                    .map(|((_, k), _)| k.clone())
+                    .collect();
+                for k in keys {
+                    if let Some(mut win) = w.open.remove(&(sid.clone(), k.clone())) {
+                        win.background = true;
+                        w.open.insert((sid.clone(), format!("bg:{k}")), win);
+                    }
+                }
+            }
+            WinOp::Update { key, win } => {
+                if w.open.contains_key(&key) {
+                    w.open.insert(key, win);
+                }
+            }
+            WinOp::Close { key, recent } => {
+                if w.open.remove(&key).is_some() {
+                    w.recent.push(recent);
+                }
+            }
+            WinOp::Edited { sid, paths, now } => {
+                w.prune(now);
+                for p in paths {
+                    w.edits.push((sid.clone(), p, now));
+                }
+            }
+            WinOp::DropSession { sid } => {
+                w.open.retain(|(s, _), _| *s != sid);
+            }
+        }
+    }
+}
+
+fn is_closing(ops: &[WinOp], target: &(String, String)) -> bool {
+    ops.iter().any(|op| match op {
+        WinOp::Close { key, .. } => key == target,
+        WinOp::DropSession { sid } => *sid == target.0,
+        _ => false,
+    })
+}
+
 impl Windows {
     fn prune(&mut self, now: i64) {
         self.recent.retain(|r| now - r.2 < REMEMBER_MS);
@@ -219,12 +302,12 @@ fn resnap(git: &Git, before: &[RepoSnap]) -> Vec<RepoSnap> {
 /// of its directory, those its `cd` and `-C` lead to, and those where the
 /// session holds leases.
 fn targets(env: &Env, sid: &str, command: &str) -> R<BTreeSet<String>> {
-    let cwd = fsys::to_str(&env.cwd);
+    let cwd = crate::bashguard::real_dir(&fsys::to_str(&env.cwd));
     let cwd_exempt = exempt::find(&env.g.exempt, &cwd).is_some()
         || env.world.root_of(&cwd).is_some_and(|(ws, _)| exempt::find(&ws.exempt, &cwd).is_some());
     let mut ids = BTreeSet::new();
     if !cwd_exempt
-        && let Some(ws) = env.world.by_cwd(&env.cwd)
+        && let Some((ws, _)) = env.world.root_of(&cwd)
     {
         ids.insert(ws.row.id.clone());
     }
@@ -269,7 +352,7 @@ fn rediscover(env: &mut Env, ids: &BTreeSet<String>) -> R<()> {
             let d = crate::handlers::workspace::discover(env, Path::new(&r.path), r.ci, ws.cfg.repos.scan_depth, &ws.exempt, &[]);
             crate::handlers::workspace::store_repos(env, id, &r.name, &d.found, false)?;
         }
-        env.d.windows().discovered.insert(id.clone(), now);
+        env.win_ops.borrow_mut().push(WinOp::Discovered(id.clone(), now));
     }
     env.reload()
 }
@@ -313,12 +396,18 @@ pub fn open(env: &mut Env, sid: &str, agent: Option<&str>, call_id: &str, comman
         }
     }
     let one: String = command.chars().take(1000).collect();
-    let mut w = env.d.windows();
-    w.prune(env.now);
-    w.open.insert(
-        (sid.to_string(), call_id.to_string()),
-        Window { agent: agent.map(str::to_string), opened_at: env.now, command: one, background: false, snap_at: env.now, repos: snaps },
-    );
+    env.win_ops.borrow_mut().push(WinOp::Open {
+        key: (sid.to_string(), call_id.to_string()),
+        win: Window {
+            agent: agent.map(str::to_string),
+            opened_at: env.now,
+            command: one,
+            background: false,
+            snap_at: env.now,
+            repos: snaps,
+        },
+        now: env.now,
+    });
     Ok(())
 }
 
@@ -335,48 +424,41 @@ pub struct Reported {
 /// Closes a foreground or completed background window (`PostToolUse`) and
 /// reconciles it. Returns texts for the session.
 pub fn close(env: &Env, sid: &str, call_id: &str, rep: &mut Reported) -> R<Vec<String>> {
-    let w = {
-        let mut windows = env.d.windows();
-        windows
-            .open
-            .remove(&(sid.to_string(), call_id.to_string()))
-            .or_else(|| windows.open.remove(&(sid.to_string(), format!("bg:{call_id}"))))
-            .or_else(|| windows.open.remove(&(sid.to_string(), format!("bg:daemon:{call_id}"))))
+    let found = {
+        let windows = env.d.windows();
+        let candidates = [
+            (sid.to_string(), call_id.to_string()),
+            (sid.to_string(), format!("bg:{call_id}")),
+            (sid.to_string(), format!("bg:daemon:{call_id}")),
+        ];
+        let ops = env.win_ops.borrow();
+        candidates
+            .into_iter()
+            .find(|k| !is_closing(&ops, k) && windows.open.contains_key(k))
+            .and_then(|k| windows.open.get(&k).cloned().map(|w| (k, w)))
     };
-    let Some(w) = w else { return Ok(vec![]) };
+    let Some((key, w)) = found else { return Ok(vec![]) };
     let after = resnap(&env.d.git, &w.repos);
     let texts = reconcile(env, sid, &w, &after, rep)?;
-    env.d.windows().recent.push((sid.to_string(), w.snap_at, env.now));
+    env.win_ops.borrow_mut().push(WinOp::Close { key, recent: (sid.to_string(), w.snap_at, env.now) });
     Ok(texts)
 }
 
 /// Promotes open main-agent foreground windows of `sid` into background windows
 /// keyed by `bg:<call_id>` (for harnesses like AGY where `Stop(fullyIdle=false)`
 /// fires while async commands are still running and `PostToolUse` fires on exit).
-pub fn promote_foreground_bash(d: &Daemon, sid: &str) {
-    let mut w = d.windows();
-    let keys: Vec<String> = w
-        .open
-        .iter()
-        .filter(|((s, k), win)| s == sid && !k.starts_with("bg:") && win.agent.is_none())
-        .map(|((_, k), _)| k.clone())
-        .collect();
-    for k in keys {
-        if let Some(mut win) = w.open.remove(&(sid.to_string(), k.clone())) {
-            win.background = true;
-            w.open.insert((sid.to_string(), format!("bg:{k}")), win);
-        }
-    }
+pub fn promote_foreground_bash(env: &Env, sid: &str) {
+    env.win_ops.borrow_mut().push(WinOp::PromoteForeground { sid: sid.to_string() });
 }
 
 /// A background call started: its window stays open under the task ID
 /// (harness.md section 5.3).
-pub fn to_background(d: &Daemon, sid: &str, call_id: &str, task: &str) {
-    let mut w = d.windows();
-    if let Some(mut win) = w.open.remove(&(sid.to_string(), call_id.to_string())) {
-        win.background = true;
-        w.open.insert((sid.to_string(), format!("bg:{task}")), win);
-    }
+pub fn to_background(env: &Env, sid: &str, call_id: &str, task: &str) {
+    env.win_ops.borrow_mut().push(WinOp::ToBackground {
+        sid: sid.to_string(),
+        call_id: call_id.to_string(),
+        task: task.to_string(),
+    });
 }
 
 /// Reconciles the session's background windows and rolls them forward
@@ -386,13 +468,16 @@ pub fn roll_background(env: &Env, sid: &str, rep: &mut Reported) -> R<Vec<String
     let mut texts = Vec::new();
     for k in keys {
         let key = (sid.to_string(), k);
-        let Some(mut win) = env.d.windows().open.remove(&key) else { continue };
+        if is_closing(&env.win_ops.borrow(), &key) {
+            continue;
+        }
+        let Some(mut win) = env.d.windows().open.get(&key).cloned() else { continue };
         let after = resnap(&env.d.git, &win.repos);
-        let r = reconcile(env, sid, &win, &after, rep);
+        let r = reconcile(env, sid, &win, &after, rep)?;
         win.repos = after;
         win.snap_at = env.now;
-        env.d.windows().open.insert(key, win);
-        texts.extend(r?);
+        env.win_ops.borrow_mut().push(WinOp::Update { key, win });
+        texts.extend(r);
     }
     Ok(texts)
 }
@@ -411,10 +496,14 @@ pub fn close_background(env: &Env, sid: &str, running: Option<&[String]>, rep: &
         if still(&id) {
             continue;
         }
-        let Some(win) = env.d.windows().open.remove(&(sid.to_string(), k)) else { continue };
+        let key = (sid.to_string(), k);
+        if is_closing(&env.win_ops.borrow(), &key) {
+            continue;
+        }
+        let Some(win) = env.d.windows().open.get(&key).cloned() else { continue };
         let after = resnap(&env.d.git, &win.repos);
         texts.extend(reconcile(env, sid, &win, &after, rep)?);
-        env.d.windows().recent.push((sid.to_string(), win.snap_at, env.now));
+        env.win_ops.borrow_mut().push(WinOp::Close { key, recent: (sid.to_string(), win.snap_at, env.now) });
     }
     let ids: Vec<String> = {
         let mut st = env.c.prepare("SELECT background_id FROM open_call WHERE session=?1 AND background_id IS NOT NULL")?;
@@ -447,18 +536,14 @@ pub fn close_foreground(env: &Env, sid: &str, agent: Option<&str>, rep: &mut Rep
 }
 
 /// Forgets a session's windows (it ended).
-pub fn drop_session(d: &Daemon, sid: &str) {
-    d.windows().open.retain(|(s, _), _| s != sid);
+pub fn drop_session(env: &Env, sid: &str) {
+    env.win_ops.borrow_mut().push(WinOp::DropSession { sid: sid.to_string() });
 }
 
 /// An edit call by `sid` on these paths: a change to them in another
 /// session's window is the editor's own (harness.md section 5.2).
-pub fn edited(d: &Daemon, sid: &str, paths: &[String], now: i64) {
-    let mut w = d.windows();
-    w.prune(now);
-    for p in paths {
-        w.edits.push((sid.to_string(), p.clone(), now));
-    }
+pub fn edited(env: &Env, sid: &str, paths: &[String], now: i64) {
+    env.win_ops.borrow_mut().push(WinOp::Edited { sid: sid.to_string(), paths: paths.to_vec(), now });
 }
 
 /// Sessions other than `sid` whose Bash windows overlapped the time since
@@ -541,10 +626,19 @@ fn reconcile(env: &Env, sid: &str, w: &Window, after: &[RepoSnap], rep: &mut Rep
         .world
         .by_cwd(&env.cwd)
         .or_else(|| w.repos.first().and_then(|r| env.world.ws(&r.ws)))
-        .map(|ws| ws.cfg.bash.background_window_secs as i64 * 1000)
+        .map(|ws| tcas_sys::clock::secs_to_ms(ws.cfg.bash.background_window_secs))
         .unwrap_or(60_000);
     let running = others_running(env.d, sid, since, env.now, window_ms);
-    let edits = edits_since(env.d, since);
+    let mut edits = edits_since(env.d, since);
+    for op in env.win_ops.borrow().iter() {
+        if let WinOp::Edited { sid: es, paths, now } = op
+            && *now >= since
+        {
+            for p in paths {
+                edits.push((es.clone(), p.clone()));
+            }
+        }
+    }
     let v = Viewer::new(&env.cwd, env.now);
 
     let mut acquire: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -586,7 +680,7 @@ fn reconcile(env: &Env, sid: &str, w: &Window, after: &[RepoSnap], rep: &mut Rep
         if let Some(c) = &a.common_dir {
             let new: Vec<&String> = a.worktrees.difference(&b.worktrees).collect();
             if !new.is_empty() {
-                env.d.windows().discovered.remove(&b.ws);
+                env.win_ops.borrow_mut().push(WinOp::InvalidateDiscovered(b.ws.clone()));
             }
             for n in new {
                 if let Some(dir) = worktree_dir(c, n)
@@ -789,11 +883,7 @@ pub fn holders_in(env: &Env, ws: &Ws, root: &str, dir: &str) -> R<BTreeSet<Strin
     let dk = relpath::key(dir, ci);
     Ok(store::leases_ws(env.c, &ws.row.id)?
         .into_iter()
-        .filter(|l| l.root == root)
-        .filter(|l| match &l.repo {
-            Some(r) => relpath::key(r, ci) == dk,
-            None => l.is_prefix && (relpath::contains(&l.path_key, &dk) || relpath::contains(&dk, &l.path_key)),
-        })
+        .filter(|l| engine::lease_in_checkout(l, root, &dk, ci))
         .map(|l| l.session)
         .collect())
 }

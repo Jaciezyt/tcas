@@ -16,15 +16,15 @@
 
 | 事件 | 匹配工具（matcher） | 失败策略 | 作用 |
 |---|---|---|---|
-| `SessionStart` | 全部 | 默认 | 将 `export TCAS_SESSION="claude:<id>"` 写入 `CLAUDE_ENV_FILE`；收集 `--add-dir` 与 `.claude/settings*.json` 的 `permissions.additionalDirectories` 并入当前 workspace；向模型注入 workspace 说明与他人的租约摘要；处理 `/clear` 后的租约无缝接管 |
+| `SessionStart` | 无 | 默认 | 将 `export TCAS_SESSION="claude:<id>"` 写入 `CLAUDE_ENV_FILE`；收集 `--add-dir` 以及项目级 `.claude/settings.json` 与 `.claude/settings.local.json` 的 `permissions.additionalDirectories` 并入当前 workspace；向模型注入 workspace 说明与他人的租约摘要；处理 `/clear` 后的租约无缝接管 |
 | `UserPromptSubmit` | 无 | 默认 | 激活会话、截取首条用户输入（非 `<task-notification>`）前 80 字符作为会话标题、投递待发通知 |
 | `DirectoryAdded` | 无 | 默认 | 当用户在运行中执行 `/add-dir` 时，若当前目录已处于打开的 workspace，自动将新目录并入为持久化根 |
-| `PreToolUse` | `Edit\|Write\|NotebookEdit` | `onFailure: "block"` | 拦截对 `~/.tcas` 和 `.tcas.toml` 的写入；对托管文件执行租约检查（`auto` 自动加锁、`strict` 校验已持有）；`tcasd` 不可达时失败即拒绝 |
+| `PreToolUse` | `Edit\|Write\|NotebookEdit\|MultiEdit` | `onFailure: "block"` | 拦截对 `~/.tcas` 和 `.tcas.toml` 的写入；对托管文件执行租约检查（`auto` 自动加锁、`strict` 校验已持有）；`tcasd` 不可达时失败即拒绝 |
 | `PreToolUse` | `Bash` | `onFailure: "block"` | 自动批准安全 `tcas` 子命令；将单独运行的前台 `tcas lease wait` 通过 `updatedInput` 改写为 `run_in_background: true`；拦截危险 Git 命令与受保护路径；打开 Bash 对账窗口 |
-| `PostToolUse` | `Edit\|Write\|NotebookEdit` | 默认 | 标记文件已编辑、检测是否改到了 workspace 外部仓库、达到 `hint_after_files` 时提醒先申请目录、投递待发通知 |
+| `PostToolUse` | `Edit\|Write\|NotebookEdit\|MultiEdit` | 默认 | 标记文件已编辑、检测是否改到了 workspace 外部仓库、达到 `hint_after_files` 时提醒先申请目录、投递待发通知 |
 | `PostToolUse` | `Bash` | 默认 | 关闭前台 Bash 对账窗口并比对变更；后台命令则记录 `backgroundTaskId` 保持窗口并滚动对账 |
 | `PostToolUse` | `Read\|Grep` | 默认 | 刷新自己持有租约的 `touched_at` 使用时间；当 `Read` 读到他人持有的文件时给出一次性「读取提示」（附对方 `brief`） |
-| `PostToolUseFailure` | `Edit\|Write\|NotebookEdit\|Bash` | 默认 | 清理失败工具的进行中状态，对可能已部分执行的 Bash 命令仍完成对账 |
+| `PostToolUseFailure` | `Edit\|Write\|NotebookEdit\|MultiEdit\|Bash` | 默认 | 清理失败工具的进行中状态，对可能已部分执行的 Bash 命令仍完成对账 |
 | `Stop` | 无 | 默认 | 关闭主 Agent 的进行中调用与已结束后台命令的窗口；会话转入 `idle`（触发「已提交且回合结束的显式租约可让出」判定） |
 | `SubagentStop` | 无 | 默认 | 关闭该子 Agent 尚未关闭的工具调用窗口，不影响主会话状态 |
 | `SessionEnd` | 无 | 默认 | 结束会话：释放干净租约，将未提交的脏文件租约转为 `orphaned`（若 `reason == "clear"` 则暂留给同进程紧随而来的新会话接管） |

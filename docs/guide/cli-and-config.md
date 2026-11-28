@@ -19,7 +19,7 @@ tcas doctor --json
 ```
 
 - 成功时，标准输出打印格式化后的 JSON 结果对象或数组。
-- 发生错误时，标准输出打印统一的错误封装：
+- 当遇到 CLI 参数错误、权限不足（如 `user_only` / `session_only`）、目标不存在（`not_found`）、`tcasd` 不可达或服务端返回请求错误时，标准输出打印统一的错误封装：
   ```json
   {
     "ok": false,
@@ -29,7 +29,11 @@ tcas doctor --json
     }
   }
   ```
-- 例外：`tcas log --follow --json` 模式下，每条增量事件按行输出紧凑 JSON（NDJSON），便于管道流式处理。
+- **业务状态非零退出码的结构化输出**（不包裹 `error`，直接输出对应结果对象，便于脚本读取完整状态）：
+  - `tcas lease acquire` / `tcas lease wait` / `tcas lease grant` 在租约冲突被拒（退出码 `3`）、等待超时（退出码 `4`）、死锁（退出码 `5`）或目录过大等规则拒绝（退出码 `1`）时，直接输出 `AcquireResult` JSON（由 `"outcome"` 字段标识 `"granted"` / `"denied"` / `"timeout"` / `"deadlock"` / `"refused"` / `"cancelled"`）；
+  - `tcas daemon status` 在守护进程未运行时（退出码 `1`）输出 `{ "running": false }`；
+  - `tcas commit` 在某仓库提交失败时（退出码 `1`）输出包含各仓库 `"error"`、`"released"` 与 `"still_held"` 的提交结果对象。
+- 流式例外：`tcas log --follow --json` 模式下，每条增量事件按行输出紧凑 JSON（NDJSON），便于管道流式处理。
 
 ### 2. 工作区定位与路径规则
 
@@ -53,7 +57,8 @@ TCAS 通过以下顺序识别命令发起者（可用 `tcas whoami` 验证）：
 - **用户与会话均可用（会话受限）**：
   - `workspace open`：会话仅可打开当前所在 checkout 根目录或非仓库当前目录，不可带 `--strict` / `--no-git-hooks`，不可打开 `/` 或 `$HOME`，且发现的 checkout 数不能超过 `agents.open_max_checkouts`（默认 `8`）。
   - `workspace add`：会话一次仅可添加一个 checkout 根目录。
-  - `workspace close` / `workspace remove`：会话只能关闭自己打开的 workspace（或移除自己添加的根），且目标下不能有任何租约或其他活跃会话，不可使用 `--force`。
+  - `workspace close`：会话只能关闭自己打开的 workspace，且整个 workspace 下不能有任何租约或其他活跃会话，不可使用 `--force`。
+  - `workspace remove`：会话只能移除自己添加的非首个根目录，且被移除的该根目录下不能有任何租约（不检查同 workspace 其他根目录上的活跃会话），不可使用 `--force`。
 - **仅用户可用（会话执行返回退出码 `6`）**：`workspace set`、`workspace close --force`、`workspace remove --force`、`lease grant`、`lease transfer`、`lease release --force`、`session end`、`exempt add`、`exempt remove`、`git-hooks install`、`git-hooks remove`、`plugin install`、`daemon stop`。
 
 ---

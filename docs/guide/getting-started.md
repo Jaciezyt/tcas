@@ -122,9 +122,9 @@ opened /Users/me/Code/my-app (mode auto), 1 checkout:
 $ cd ~/Code/product
 $ tcas workspace open
 opened /Users/me/Code/product (mode auto), 3 checkouts:
-  web/                repo        main
   api/                repo        main
   api/vendor/proto/   submodule   (detached at 3f2a91c)
+  web/                repo        main
 ```
 
 TCAS 会自动递归发现子仓库、子模块和内部 worktree（默认最大扫描深度 `scan_depth = 4`），并为每个仓库安装配置式 Git hooks。

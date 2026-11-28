@@ -6,6 +6,22 @@ pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// Converts seconds to milliseconds, saturating at `i64::MAX`.
+pub const fn secs_to_ms(secs: u64) -> i64 {
+    match secs.checked_mul(1_000) {
+        Some(ms) if ms <= i64::MAX as u64 => ms as i64,
+        _ => i64::MAX,
+    }
+}
+
+/// Converts days to milliseconds, saturating at `i64::MAX`.
+pub const fn days_to_ms(days: u64) -> i64 {
+    match days.checked_mul(86_400_000) {
+        Some(ms) if ms <= i64::MAX as u64 => ms as i64,
+        _ => i64::MAX,
+    }
+}
+
 fn local(ms: i64) -> libc::tm {
     let t: libc::time_t = (ms / 1000) as libc::time_t;
     // SAFETY: localtime_r writes into the zeroed struct we pass and returns it.
@@ -175,5 +191,16 @@ mod tests {
         let hm = parse_bound("2026-11-23 14:02:07", now, false).unwrap().unwrap();
         assert_eq!(stamp(hm), "2026-11-23 14:02:07");
         assert!(parse_bound("bogus", now, false).is_err());
+    }
+
+    #[test]
+    fn saturating_conversions() {
+        assert_eq!(secs_to_ms(0), 0);
+        assert_eq!(secs_to_ms(30), 30_000);
+        assert_eq!(secs_to_ms(u64::MAX), i64::MAX);
+        assert_eq!(secs_to_ms((i64::MAX as u64) / 1_000 + 10), i64::MAX);
+        assert_eq!(days_to_ms(0), 0);
+        assert_eq!(days_to_ms(30), 30 * 86_400_000);
+        assert_eq!(days_to_ms(u64::MAX), i64::MAX);
     }
 }

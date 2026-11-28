@@ -9,7 +9,7 @@ Other coding sessions may be working in this workspace at the same time. Each ma
 
 ## Automatic Leases & Refused Edits
 
-- Editing a file (`edit_file`, `write_file`) automatically takes its lease (in `strict` mode, you must run `tcas lease acquire` first).
+- Editing a file (`edit_file`, `write_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`) automatically takes its lease (in `strict` mode, you must run `tcas lease acquire` first).
 - If an edit is **refused**, another session holds that path. Do **not** work around the refusal using `run_command` or another tool:
   - Read their `brief`. If it already covers the exact change you were about to make, do **not** wait—tell the user.
   - To wait until the path is free, run `tcas lease wait <path...> --brief "<one line: what you need it for>"` via `run_command` as a **background** command (`WaitMsBeforeAsync: 500`), then work on unrelated files or end your turn; you will be woken and notified when it is granted. Never block in the foreground or poll.

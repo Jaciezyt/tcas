@@ -392,8 +392,8 @@ fn clear_stalled_for_session(c: &Connection, sid: &str, now: i64) -> R<()> {
     for l in store::leases_session(c, sid)? {
         if let Some(since) = l.stalled_at {
             c.execute(
-                "UPDATE lease SET stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3",
-                rusqlite::params![l.workspace, l.root, l.path_key],
+                "UPDATE lease SET stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?4",
+                rusqlite::params![l.workspace, l.root, l.path_key, l.is_prefix as i64],
             )?;
             store::event(
                 c,
@@ -413,8 +413,8 @@ pub fn readopt(c: &Connection, sid: &str, now: i64) -> R<()> {
     for l in store::leases_session(c, sid)? {
         if l.state == tcas_core::lease::LeaseState::Orphaned {
             c.execute(
-                "UPDATE lease SET state='active' WHERE workspace=?1 AND root=?2 AND path_key=?3",
-                rusqlite::params![l.workspace, l.root, l.path_key],
+                "UPDATE lease SET state='active' WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?4",
+                rusqlite::params![l.workspace, l.root, l.path_key, l.is_prefix as i64],
             )?;
             store::event(c, now, Some(&l.workspace), Some(sid), "lease.readopted", json!({ "root": l.root, "path": l.path }))?;
         }

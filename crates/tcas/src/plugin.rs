@@ -82,8 +82,16 @@ fn write_if_changed(p: &Path, text: &str) -> Result<(), String> {
     if std::fs::read_to_string(p).is_ok_and(|t| t == text) {
         return Ok(());
     }
-    let tmp = p.with_extension("tmp");
-    std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, p)).map_err(|e| format!("{}: {e}", p.display()))
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let tmp = p.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)
+        .and_then(|_| std::fs::rename(&tmp, p))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{}: {e}", p.display())
+        })
 }
 
 pub fn path(harness: &str, json: bool) -> i32 {

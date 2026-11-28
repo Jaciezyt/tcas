@@ -192,7 +192,7 @@ pub fn verdict(l: &LeaseFacts, h: &HolderFacts, now: i64, lim: &Limits) -> Verdi
     // waited-for directory, or a file outside a checkout, is explicit
     // (leases.md sections 4 and 7).
     if l.source == Source::Wait && l.in_repo && !l.is_prefix {
-        let until = l.acquired_at + lim.waited_grace_ms;
+        let until = l.acquired_at.saturating_add(lim.waited_grace_ms);
         if now < until {
             return v(Yield::Never, Why::Grace, Some(until));
         }
@@ -200,7 +200,7 @@ pub fn verdict(l: &LeaseFacts, h: &HolderFacts, now: i64, lim: &Limits) -> Verdi
     }
 
     // Explicit leases, every directory lease, and files outside a checkout.
-    let idle_until = l.touched_at + lim.explicit_idle_ms;
+    let idle_until = l.touched_at.saturating_add(lim.explicit_idle_ms);
     if now >= idle_until {
         return v(free, Why::Expired, None);
     }

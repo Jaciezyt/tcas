@@ -40,7 +40,7 @@ pub fn checkout_at<'a>(env: &'a Env, abs: &str) -> Option<Co<'a>> {
     let k = relpath::key(&rel, root.ci);
     let dir = match ws.repos.iter().find(|r| r.root == root.name && relpath::key(&r.dir, root.ci) == k) {
         Some(r) => r.dir.clone(),
-        None => crate::repos::owning(&root.path, abs).filter(|d| relpath::key(d, root.ci) == k)?,
+        None => crate::repos::owning(&root.path, abs, root.ci).filter(|d| relpath::key(d, root.ci) == k)?,
     };
     Some(Co { ws, root: root.name.clone(), abs: ws.repo_abs(&root.name, &dir), dir, ci: root.ci })
 }
@@ -169,11 +169,7 @@ fn in_checkout(env: &Env, co: &Co) -> R<Vec<LeaseRow>> {
     let dk = relpath::key(&co.dir, co.ci);
     Ok(store::leases_ws(env.c, &co.ws.row.id)?
         .into_iter()
-        .filter(|l| l.root == co.root)
-        .filter(|l| match &l.repo {
-            Some(r) => relpath::key(r, co.ci) == dk || (l.is_prefix && relpath::contains(&l.path_key, &dk)),
-            None => l.is_prefix && (relpath::contains(&l.path_key, &dk) || relpath::contains(&dk, &l.path_key)),
-        })
+        .filter(|l| engine::lease_in_checkout(l, &co.root, &dk, co.ci))
         .collect())
 }
 
@@ -220,8 +216,8 @@ fn pre_commit(env: &Env, co: &Co, by: Option<&str>, a: &GitHookArgs) -> R<Value>
                     })
                 {
                     env.c.execute(
-                        "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3",
-                        params![l.workspace, l.root, l.path_key, env.now],
+                        "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
+                        params![l.workspace, l.root, l.path_key, env.now, l.is_prefix as i64],
                     )?;
                 }
             }
@@ -342,8 +338,8 @@ pub fn process_commit(env: &Env, ws: &Ws, root: &str, dir: &str, hash: &str, pat
 
 fn committed(env: &Env, l: &LeaseRow) -> R<()> {
     env.c.execute(
-        "UPDATE lease SET committed_at=?4, touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3",
-        params![l.workspace, l.root, l.path_key, env.now],
+        "UPDATE lease SET committed_at=?4, touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
+        params![l.workspace, l.root, l.path_key, env.now, l.is_prefix as i64],
     )?;
     Ok(())
 }
@@ -431,7 +427,7 @@ pub fn prepare(env: &mut Env, req: &Request) -> R<Value> {
         let mut start = PathBuf::from(&probe);
         while !start.exists() && start.pop() {}
         let repo = if abspath::contains(&root_path, &fsys::to_str(&start), ws.ci(&root)) {
-            crate::repos::owning(&root_path, &fsys::to_str(&start))
+            crate::repos::owning(&root_path, &fsys::to_str(&start), ws.ci(&root))
         } else {
             None
         };
@@ -468,8 +464,8 @@ pub fn prepare(env: &mut Env, req: &Request) -> R<Value> {
                 })
             {
                 env.c.execute(
-                    "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3",
-                    params![l.workspace, l.root, l.path_key, env.now],
+                    "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
+                    params![l.workspace, l.root, l.path_key, env.now, l.is_prefix as i64],
                 )?;
             }
         }

@@ -4,6 +4,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use tcas_core::pathfmt::shell_quote;
 use tcas_sys::fsys;
@@ -61,9 +64,13 @@ pub fn write_config(home: &Home) -> std::io::Result<()> {
     if std::fs::read_to_string(&p).ok().as_deref() == Some(text.as_str()) {
         return Ok(());
     }
-    let tmp = p.with_extension("gitconfig.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &p)
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = p.with_file_name(format!(".git-hooks.{}.{seq}.gitconfig.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &p)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// git runs hooks defined in its configuration: tried once in a temporary

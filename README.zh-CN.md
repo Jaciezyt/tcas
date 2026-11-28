@@ -81,13 +81,13 @@ SESSION         STATE   LAST   TITLE                     LEASES
 claude:1cce03d4 active  now    add export button         1
 claude:7958a1b2 active  now    fix login redirect        1
 
-claude:7958a1b2
+claude:7958a1b2  fix login redirect
   src/auth/                   cli    14:02   dir, 1 file, used 0s ago
   brief: "Fix the login redirect loop in src/auth"
 …
 
 $ tcas lease who src/auth/session.ts
-src/auth/session.ts  src/auth/ leased by claude:7958a1b2 since 14:02 (cli, dir, 1 file, used 0s ago)
+src/auth/session.ts  src/auth/ leased by claude:7958a1b2 (fix login redirect) since 14:02 (cli, dir, 1 file, used 0s ago)
                        their brief: "Fix the login redirect loop in src/auth"
 ```
 

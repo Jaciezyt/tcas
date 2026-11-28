@@ -347,7 +347,7 @@ pub fn open(env: &mut Env, req: &Request) -> R<Value> {
             outside.extend(found.outside);
         }
         env.reload()?;
-        let ws = env.world.ws(&id).cloned().unwrap();
+        let ws = env.world.ws(&id).cloned().ok_or_else(|| Fail::bad("workspace vanished"))?;
         let res = OpenResult {
             workspace: view(env, &ws)?,
             added: vec![],
@@ -542,7 +542,7 @@ pub fn add(env: &mut Env, req: &Request) -> R<Value> {
         added.push(rname);
     }
     env.reload()?;
-    let ws = env.world.ws(&ws.row.id).cloned().unwrap();
+    let ws = env.world.ws(&ws.row.id).cloned().ok_or_else(|| Fail::bad("workspace vanished"))?;
     let res = OpenResult {
         workspace: view(env, &ws)?,
         added,

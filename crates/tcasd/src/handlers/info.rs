@@ -80,13 +80,13 @@ pub fn status(env: &mut Env, req: &Request) -> R<Value> {
     for l in all.iter().filter(|l| !l.is_prefix) {
         let r = env.resolve(&ws.abs(&l.root, &l.path));
         for pr in engine::release_if_excluded(env, &r)? {
-            gone.insert((l.root.clone(), l.path_key.clone()));
+            gone.insert((l.root.clone(), l.path_key.clone(), l.is_prefix));
             released.push(pr);
         }
     }
     let orphans: Vec<&store::LeaseRow> = all
         .iter()
-        .filter(|l| l.state == LeaseState::Orphaned && !gone.contains(&(l.root.clone(), l.path_key.clone())))
+        .filter(|l| l.state == LeaseState::Orphaned && !gone.contains(&(l.root.clone(), l.path_key.clone(), l.is_prefix)))
         .collect();
     let dirty = engine::dirty_of(env, &ws, &orphans);
     for l in orphans {
@@ -119,17 +119,32 @@ pub fn status(env: &mut Env, req: &Request) -> R<Value> {
 /// Checkouts outside every workspace that sessions here edited, still
 /// outside (leases.md section 3).
 fn outside(env: &Env, ws: &Ws) -> R<Vec<tcas_core::proto::OutsideEdit>> {
+    let mut sessions_by_path: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    {
+        let mut st = env.c.prepare(
+            "SELECT path, session FROM outside_edit WHERE workspace=?1 ORDER BY rowid",
+        )?;
+        let rows = st.query_map([&ws.row.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (p, s) = row?;
+            let list = sessions_by_path.entry(p).or_default();
+            if !list.contains(&s) {
+                list.push(s);
+            }
+        }
+    }
     let mut st = env.c.prepare(
-        "SELECT path, SUM(edits), GROUP_CONCAT(session, ' '), MAX(last_at) FROM outside_edit WHERE workspace=?1 \
+        "SELECT path, SUM(edits), MAX(last_at) FROM outside_edit WHERE workspace=?1 \
          GROUP BY path ORDER BY MAX(last_at) DESC",
     )?;
     let rows = st.query_map([&ws.row.id], |r| {
-        let sessions: String = r.get(2)?;
+        let path: String = r.get(0)?;
+        let sessions = sessions_by_path.remove(&path).unwrap_or_default();
         Ok(tcas_core::proto::OutsideEdit {
-            path: r.get(0)?,
+            path,
             edits: r.get::<_, i64>(1)? as u64,
-            sessions: sessions.split(' ').map(str::to_string).collect(),
-            last_at: r.get(3)?,
+            sessions,
+            last_at: r.get(2)?,
         })
     })?;
     let mut out = Vec::new();
