@@ -69,6 +69,75 @@ impl LeaseState {
     }
 }
 
+/// Grace window for `/clear` replacement `session_start` to take over active
+/// clean and directory leases left behind by `session_end(reason = "clear")`.
+pub const CLEAR_HANDOFF_MS: i64 = 60_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionState {
+    Active,
+    Idle,
+    Ended,
+}
+
+impl SessionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionState::Active => "active",
+            SessionState::Idle => "idle",
+            SessionState::Ended => "ended",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<SessionState> {
+        match s {
+            "active" => Some(SessionState::Active),
+            "idle" => Some(SessionState::Idle),
+            "ended" => Some(SessionState::Ended),
+            _ => None,
+        }
+    }
+
+    pub fn is_live(self) -> bool {
+        !matches!(self, SessionState::Ended)
+    }
+
+    pub fn is_ended(self) -> bool {
+        matches!(self, SessionState::Ended)
+    }
+
+    pub fn is_idle(self) -> bool {
+        matches!(self, SessionState::Idle)
+    }
+
+    /// Timestamp when an ended session's `/clear` handoff grace window ends,
+    /// or `None` if the session is not ended or its handoff window has elapsed.
+    pub fn clear_handoff_until(self, ended_at: Option<i64>, now: i64, handoff_ms: i64) -> Option<i64> {
+        if !self.is_ended() || handoff_ms <= 0 {
+            return None;
+        }
+        let ended = ended_at?;
+        if now.saturating_sub(ended) < handoff_ms {
+            Some(ended.saturating_add(handoff_ms))
+        } else {
+            None
+        }
+    }
+
+    /// Whether this ended session is inside its `/clear` handoff protection
+    /// window, preserving active clean/directory leases pending `take_over`.
+    pub fn in_clear_handoff(self, ended_at: Option<i64>, now: i64, handoff_ms: i64) -> bool {
+        self.clear_handoff_until(ended_at, now, handoff_ms).is_some()
+    }
+
+    /// Whether this ended session is past its `/clear` handoff window, so any
+    /// remaining `LeaseState::Active` leases must yield or be reclaimed.
+    pub fn clear_handoff_expired(self, ended_at: Option<i64>, now: i64, handoff_ms: i64) -> bool {
+        self.is_ended() && !self.in_clear_handoff(ended_at, now, handoff_ms)
+    }
+}
+
 /// Whether an existing lease `(l_key, l_dir)` already covers a wanted path.
 pub fn covers(l_key: &str, l_dir: bool, w_key: &str, w_dir: bool) -> bool {
     if l_dir {
@@ -78,11 +147,13 @@ pub fn covers(l_key: &str, l_dir: bool, w_key: &str, w_dir: bool) -> bool {
     }
 }
 
-/// The two time limits of leases.md section 6, in milliseconds.
+/// The time limits of leases.md section 6 plus the `/clear` handoff grace
+/// window, in milliseconds.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub explicit_idle_ms: i64,
     pub waited_grace_ms: i64,
+    pub clear_handoff_ms: i64,
 }
 
 /// What the rules need to know about a lease.
@@ -101,11 +172,52 @@ pub struct LeaseFacts {
 /// What the rules need to know about the holder.
 #[derive(Debug, Clone, Copy)]
 pub struct HolderFacts {
-    pub ended: bool,
-    /// The holder's turn has ended (`idle`): `Stop` fired and nothing ran since.
-    pub turn_ended: bool,
+    pub state: SessionState,
+    /// When the session ended, if `state == SessionState::Ended`. Used to
+    /// enforce the `/clear` handoff protection window for active leases.
+    pub ended_at: Option<i64>,
     /// The holder has an edit call on this path or a Bash window in progress.
     pub busy: bool,
+}
+
+/// Inputs for the derived `stalled` predicate (leases.md section 6).
+/// `stalled` is always derived from live facts, never an independent stored state.
+#[derive(Debug, Clone, Copy)]
+pub struct StalledFacts {
+    pub lease_state: LeaseState,
+    pub is_prefix: bool,
+    pub in_repo: bool,
+    pub dirty: bool,
+    pub holder_state: SessionState,
+    pub holder_last_seen_at: i64,
+    pub holder_has_call: bool,
+    pub holder_waiting: bool,
+}
+
+/// Pure single source of truth for whether a lease is currently stalled
+/// (leases.md section 6, "停滞的租约").
+pub fn is_stalled(f: &StalledFacts, now: i64, stalled_after_ms: i64) -> bool {
+    f.dirty
+        && !f.is_prefix
+        && f.in_repo
+        && f.lease_state == LeaseState::Active
+        && f.holder_state.is_live()
+        && now.saturating_sub(f.holder_last_seen_at) > stalled_after_ms
+        && !f.holder_has_call
+        && !f.holder_waiting
+}
+
+/// Whether a lease would be stalled if its file has uncommitted changes
+/// (used to skip git queries for clearly non-stalled leases and to evaluate
+/// just-committed leases in `post-commit`).
+pub fn may_be_stalled(f: &StalledFacts, now: i64, stalled_after_ms: i64) -> bool {
+    is_stalled(&StalledFacts { dirty: true, ..*f }, now, stalled_after_ms)
+}
+
+/// Timestamp when a stalled lease crossed the stall threshold, used only as
+/// the event-deduplication watermark for `lease.stalled` / `lease.unstalled`.
+pub fn stalled_since(holder_last_seen_at: i64, now: i64, stalled_after_ms: i64) -> i64 {
+    holder_last_seen_at.saturating_add(stalled_after_ms).min(now)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,21 +279,8 @@ pub struct Verdict {
     pub until: Option<i64>,
 }
 
-/// Whether a lease held by someone else gives way to a new request at `now`
-/// (leases.md section 5 step 4).
-pub fn verdict(l: &LeaseFacts, h: &HolderFacts, now: i64, lim: &Limits) -> Verdict {
-    let free = if l.is_prefix || !l.in_repo { Yield::Now } else { Yield::IfClean };
+fn active_verdict(l: &LeaseFacts, h: &HolderFacts, now: i64, lim: &Limits, free: Yield) -> Verdict {
     let v = |yields, why, until| Verdict { yields, why, until };
-
-    if l.state == LeaseState::Orphaned {
-        return v(free, Why::Orphaned, None);
-    }
-    if h.ended {
-        return v(free, Why::HolderEnded, None);
-    }
-    if h.busy {
-        return v(Yield::Never, Why::Busy, None);
-    }
 
     // Implicit file leases in a checkout follow the file's uncommitted changes.
     if l.in_repo && !l.is_prefix && l.source.is_implicit() {
@@ -204,17 +303,52 @@ pub fn verdict(l: &LeaseFacts, h: &HolderFacts, now: i64, lim: &Limits) -> Verdi
     if now >= idle_until {
         return v(free, Why::Expired, None);
     }
-    if l.committed_at.is_some() && h.turn_ended {
+    if l.committed_at.is_some() && h.state.is_idle() {
         return v(free, Why::Committed, None);
     }
     v(Yield::Never, Why::Held, Some(idle_until))
+}
+
+/// Whether a lease held by someone else gives way to a new request at `now`
+/// (leases.md section 5 step 4).
+pub fn verdict(l: &LeaseFacts, h: &HolderFacts, now: i64, lim: &Limits) -> Verdict {
+    let free = if l.is_prefix || !l.in_repo { Yield::Now } else { Yield::IfClean };
+    let v = |yields, why, until| Verdict { yields, why, until };
+
+    if l.state == LeaseState::Orphaned {
+        return v(free, Why::Orphaned, None);
+    }
+    if h.state.is_ended() {
+        let Some(handoff_until) = h.state.clear_handoff_until(h.ended_at, now, lim.clear_handoff_ms) else {
+            return v(free, Why::HolderEnded, None);
+        };
+        // Active lease preserved during the `/clear` handoff grace window
+        // awaiting same-process `take_over`. Non-yielding leases remain held
+        // until the earlier of their normal expiry or the handoff deadline.
+        return match active_verdict(l, h, now, lim, free) {
+            Verdict { yields: Yield::Never, why, until } => {
+                let bound = until.map_or(handoff_until, |u| u.min(handoff_until));
+                v(Yield::Never, why, Some(bound))
+            }
+            other => other,
+        };
+    }
+    if h.busy {
+        return v(Yield::Never, Why::Busy, None);
+    }
+
+    active_verdict(l, h, now, lim, free)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const LIM: Limits = Limits { explicit_idle_ms: 1_800_000, waited_grace_ms: 600_000 };
+    const LIM: Limits = Limits {
+        explicit_idle_ms: 1_800_000,
+        waited_grace_ms: 600_000,
+        clear_handoff_ms: CLEAR_HANDOFF_MS,
+    };
 
     fn lease(source: Source) -> LeaseFacts {
         LeaseFacts {
@@ -228,11 +362,116 @@ mod tests {
         }
     }
 
-    const LIVE: HolderFacts = HolderFacts { ended: false, turn_ended: false, busy: false };
-    const IDLE: HolderFacts = HolderFacts { ended: false, turn_ended: true, busy: false };
+    const LIVE: HolderFacts = HolderFacts { state: SessionState::Active, ended_at: None, busy: false };
+    const IDLE: HolderFacts = HolderFacts { state: SessionState::Idle, ended_at: None, busy: false };
 
     fn y(l: &LeaseFacts, h: &HolderFacts, now: i64) -> Yield {
         verdict(l, h, now, &LIM).yields
+    }
+
+    #[test]
+    fn session_state_serialization_and_parsing_round_trip() {
+        for (st, txt) in [
+            (SessionState::Active, "active"),
+            (SessionState::Idle, "idle"),
+            (SessionState::Ended, "ended"),
+        ] {
+            assert_eq!(st.as_str(), txt);
+            assert_eq!(SessionState::parse(txt), Some(st));
+            let json = serde_json::to_string(&st).unwrap();
+            assert_eq!(json, format!("\"{txt}\""));
+            assert_eq!(serde_json::from_str::<SessionState>(&json).unwrap(), st);
+        }
+        assert_eq!(SessionState::parse("unknown"), None);
+        assert!(SessionState::Active.is_live() && !SessionState::Active.is_ended() && !SessionState::Active.is_idle());
+        assert!(SessionState::Idle.is_live() && !SessionState::Idle.is_ended() && SessionState::Idle.is_idle());
+        assert!(!SessionState::Ended.is_live() && SessionState::Ended.is_ended() && !SessionState::Ended.is_idle());
+    }
+
+    #[test]
+    fn clear_handoff_window_boundaries() {
+        let ended = SessionState::Ended;
+        // Inside 60s window.
+        assert_eq!(ended.clear_handoff_until(Some(1_000), 1_000, CLEAR_HANDOFF_MS), Some(61_000));
+        assert!(ended.in_clear_handoff(Some(1_000), 60_999, CLEAR_HANDOFF_MS));
+        assert!(!ended.clear_handoff_expired(Some(1_000), 60_999, CLEAR_HANDOFF_MS));
+
+        // Exactly at and past boundary.
+        assert_eq!(ended.clear_handoff_until(Some(1_000), 61_000, CLEAR_HANDOFF_MS), None);
+        assert!(!ended.in_clear_handoff(Some(1_000), 61_000, CLEAR_HANDOFF_MS));
+        assert!(ended.clear_handoff_expired(Some(1_000), 61_000, CLEAR_HANDOFF_MS));
+
+        // Missing ended_at or non-positive handoff window is immediately expired for Ended.
+        assert!(!ended.in_clear_handoff(None, 1_000, CLEAR_HANDOFF_MS));
+        assert!(ended.clear_handoff_expired(None, 1_000, CLEAR_HANDOFF_MS));
+        assert!(ended.clear_handoff_expired(Some(1_000), 1_000, 0));
+
+        // Live sessions are neither in handoff nor handoff-expired.
+        for live in [SessionState::Active, SessionState::Idle] {
+            assert!(!live.in_clear_handoff(Some(1_000), 1_000, CLEAR_HANDOFF_MS));
+            assert!(!live.clear_handoff_expired(Some(1_000), 100_000, CLEAR_HANDOFF_MS));
+        }
+    }
+
+    #[test]
+    fn clear_handoff_protects_clean_active_leases_until_window_elapses() {
+        let clearing = HolderFacts { state: SessionState::Ended, ended_at: Some(1_000), busy: false };
+        let explicit = lease(Source::Cli);
+        let dir = LeaseFacts { is_prefix: true, ..explicit };
+        let orphan = LeaseFacts { state: LeaseState::Orphaned, ..explicit };
+        let implicit = lease(Source::Edit);
+
+        // Within handoff window (now = 2_000 < 61_000): explicit & dir stay held with until = 61_000.
+        let ve = verdict(&explicit, &clearing, 2_000, &LIM);
+        assert_eq!((ve.yields, ve.why, ve.until), (Yield::Never, Why::Held, Some(61_000)));
+        let vd = verdict(&dir, &clearing, 2_000, &LIM);
+        assert_eq!((vd.yields, vd.why, vd.until), (Yield::Never, Why::Held, Some(61_000)));
+        // Orphaned leases still report Why::Orphaned, and clean implicit still yields as Implicit.
+        assert_eq!(verdict(&orphan, &clearing, 2_000, &LIM).why, Why::Orphaned);
+        assert_eq!(verdict(&implicit, &clearing, 2_000, &LIM).why, Why::Implicit);
+
+        // If normal idle limit ends before handoff deadline, until takes the earlier bound.
+        let expiring_soon = LeaseFacts { touched_at: 0, ..explicit };
+        let short_lim = Limits { explicit_idle_ms: 10_000, waited_grace_ms: 5_000, clear_handoff_ms: 60_000 };
+        let vs = verdict(&expiring_soon, &clearing, 2_000, &short_lim);
+        assert_eq!((vs.yields, vs.why, vs.until), (Yield::Never, Why::Held, Some(10_000)));
+
+        // Once handoff window expires (now = 61_000): active leases yield as HolderEnded.
+        let ve_after = verdict(&explicit, &clearing, 61_000, &LIM);
+        assert_eq!((ve_after.yields, ve_after.why, ve_after.until), (Yield::IfClean, Why::HolderEnded, None));
+        let vd_after = verdict(&dir, &clearing, 61_000, &LIM);
+        assert_eq!((vd_after.yields, vd_after.why, vd_after.until), (Yield::Now, Why::HolderEnded, None));
+    }
+
+    #[test]
+    fn derived_stalled_single_source_predicate() {
+        let base = StalledFacts {
+            lease_state: LeaseState::Active,
+            is_prefix: false,
+            in_repo: true,
+            dirty: true,
+            holder_state: SessionState::Active,
+            holder_last_seen_at: 1_000,
+            holder_has_call: false,
+            holder_waiting: false,
+        };
+        let threshold = 10_000;
+        // Boundary: must be strictly greater than threshold.
+        assert!(!is_stalled(&base, 11_000, threshold));
+        assert!(is_stalled(&base, 11_001, threshold));
+        assert_eq!(stalled_since(1_000, 15_000, threshold), 11_000);
+
+        // Clean, dir, non-repo, orphaned, ended, active call, or waiting are never stalled.
+        assert!(!is_stalled(&StalledFacts { dirty: false, ..base }, 20_000, threshold));
+        assert!(may_be_stalled(&StalledFacts { dirty: false, ..base }, 20_000, threshold));
+        assert!(!is_stalled(&StalledFacts { is_prefix: true, ..base }, 20_000, threshold));
+        assert!(!is_stalled(&StalledFacts { in_repo: false, ..base }, 20_000, threshold));
+        assert!(!is_stalled(&StalledFacts { lease_state: LeaseState::Orphaned, ..base }, 20_000, threshold));
+        assert!(!is_stalled(&StalledFacts { holder_state: SessionState::Ended, ..base }, 20_000, threshold));
+        assert!(!is_stalled(&StalledFacts { holder_has_call: true, ..base }, 20_000, threshold));
+        assert!(!is_stalled(&StalledFacts { holder_waiting: true, ..base }, 20_000, threshold));
+        // Idle live session with dirty file past threshold IS stalled.
+        assert!(is_stalled(&StalledFacts { holder_state: SessionState::Idle, ..base }, 20_000, threshold));
     }
 
     #[test]
@@ -284,7 +523,7 @@ mod tests {
     fn orphaned_and_ended() {
         let l = LeaseFacts { state: LeaseState::Orphaned, ..lease(Source::Cli) };
         assert_eq!(y(&l, &LIVE, 1), Yield::IfClean);
-        let gone = HolderFacts { ended: true, ..LIVE };
+        let gone = HolderFacts { state: SessionState::Ended, ended_at: None, busy: false };
         assert_eq!(y(&lease(Source::Cli), &gone, 1), Yield::IfClean);
         let d = LeaseFacts { is_prefix: true, ..lease(Source::Cli) };
         assert_eq!(y(&d, &gone, 1), Yield::Now);

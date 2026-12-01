@@ -119,32 +119,42 @@ pub fn run(home: Home) -> Result<(), String> {
     Ok(())
 }
 
+/// Handles a single client request on `stream` and compensates any wait grant
+/// if writing the response fails because the client disconnected.
+pub fn serve_connection(d: &'static Daemon, stream: UnixStream) {
+    serve(d, stream);
+}
+
 fn serve(d: &'static Daemon, stream: UnixStream) {
     let mut line = String::new();
     let mut reader = BufReader::new(&stream);
     if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
         return;
     }
-    let resp = match serde_json::from_str::<Request>(&line) {
+    let (resp, cleanup) = match serde_json::from_str::<Request>(&line) {
         Ok(req) => {
             let op = req.op.clone();
-            let r = handlers::dispatch(d, req, &stream);
+            let (r, cleanup) = handlers::dispatch_with_cleanup(d, req, &stream);
             if op == "daemon.stop" && r.ok {
-                write_resp(&stream, &r);
+                let _ = write_resp(&stream, &r);
                 shutdown(d);
             }
-            r
+            (r, cleanup)
         }
-        Err(e) => Response::err(code::BAD_REQUEST, format!("request: {e}")),
+        Err(e) => (Response::err(code::BAD_REQUEST, format!("request: {e}")), None),
     };
-    write_resp(&stream, &resp);
+    if write_resp(&stream, &resp).is_err()
+        && let Some(comp) = cleanup
+    {
+        waits::compensate_wait_grant(d, &comp, true);
+    }
 }
 
-fn write_resp(mut stream: &UnixStream, r: &Response) {
+fn write_resp(mut stream: &UnixStream, r: &Response) -> std::io::Result<()> {
     let mut s = serde_json::to_string(r).unwrap_or_else(|_| "{\"ok\":false}".into());
     s.push('\n');
-    let _ = stream.write_all(s.as_bytes());
-    let _ = stream.flush();
+    stream.write_all(s.as_bytes())?;
+    stream.flush()
 }
 
 fn shutdown(d: &'static Daemon) -> ! {
@@ -158,7 +168,7 @@ fn shutdown(d: &'static Daemon) -> ! {
             let mut r = tcas_core::proto::AcquireResult::new(tcas_core::proto::Outcome::Cancelled);
             r.session = e.session.clone();
             r.refusal = Some("tcasd was stopped by the user".into());
-            let _ = e.tx.send(r);
+            let _ = e.tx.send(waits::WaitMessage::non_grant(r));
         }
     }
     std::thread::sleep(std::time::Duration::from_millis(300));

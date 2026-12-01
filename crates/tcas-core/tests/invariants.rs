@@ -17,11 +17,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tcas_core::acquire::{self, Held, Want};
-use tcas_core::lease::{self, HolderFacts, LeaseFacts, LeaseState, Limits, Source};
+use tcas_core::lease::{self, HolderFacts, LeaseFacts, LeaseState, Limits, SessionState, Source};
 use tcas_core::relpath;
 use tcas_core::wait::{self, Graph};
 
-const LIM: Limits = Limits { explicit_idle_ms: 300, waited_grace_ms: 100 };
+const LIM: Limits = Limits { explicit_idle_ms: 300, waited_grace_ms: 100, clear_handoff_ms: 60 };
 const SESSIONS: &[&str] = &["A", "B", "C"];
 const FILES: &[&str] = &["a.txt", "src/x.ts", "src/y.ts", "src/auth/p.ts", "src/auth/q.ts", "lib/z.ts"];
 const DIRS: &[&str] = &["src", "src/auth", "lib"];
@@ -58,14 +58,18 @@ struct World {
     /// Uncommitted changes: file → the session whose change it is (`None`
     /// once that session released it, or for the user's own changes).
     dirty: BTreeMap<String, Option<String>>,
-    ended: BTreeSet<String>,
-    idle: BTreeSet<String>,
+    /// Session state and optional `ended_at` timestamp.
+    states: BTreeMap<String, (SessionState, Option<i64>)>,
     /// Waiting session → the paths it waits for, in the order waits began.
     waits: Vec<(String, Vec<(String, bool)>)>,
     now: i64,
 }
 
 impl World {
+    fn session_state(&self, s: &str) -> (SessionState, Option<i64>) {
+        self.states.get(s).copied().unwrap_or((SessionState::Active, None))
+    }
+
     fn held(&self) -> Vec<Held> {
         self.leases
             .iter()
@@ -74,8 +78,8 @@ impl World {
     }
 
     fn holder(&self, i: usize) -> HolderFacts {
-        let s = &self.leases[i].session;
-        HolderFacts { ended: self.ended.contains(s), turn_ended: self.idle.contains(s), busy: false }
+        let (state, ended_at) = self.session_state(&self.leases[i].session);
+        HolderFacts { state, ended_at, busy: false }
     }
 
     fn is_dirty(&self, i: usize) -> bool {
@@ -84,8 +88,9 @@ impl World {
     }
 
     fn active(&mut self, s: &str) {
-        self.idle.remove(s);
-        if self.ended.remove(s) {
+        let was_ended = self.session_state(s).0.is_ended();
+        self.states.insert(s.to_string(), (SessionState::Active, None));
+        if was_ended {
             for l in self.leases.iter_mut().filter(|l| l.session == s) {
                 l.facts.state = LeaseState::Active;
             }
@@ -180,7 +185,7 @@ impl World {
     fn evaluate_waits(&mut self) {
         let waits = std::mem::take(&mut self.waits);
         for (s, paths) in waits {
-            if self.ended.contains(&s) {
+            if self.session_state(&s).0.is_ended() {
                 continue;
             }
             let w: Vec<Want> = paths.iter().map(|(k, d)| Want { root: "r".into(), key: k.clone(), is_dir: *d }).collect();
@@ -287,10 +292,11 @@ fn run(seed: u64, steps: usize) {
                 format!("{s} release")
             }
             6 => {
-                // Session end: directories go, clean files go, dirty ones stay
-                // as orphans (leases.md section 6).
-                w.ended.insert(s.clone());
-                w.idle.remove(&s);
+                // Session end: normal end drops clean/dir leases and orphans
+                // dirty ones; `/clear` keeps clean/dir leases active during the
+                // handoff window while orphaning dirty ones.
+                let is_clear = r.below(3) == 0;
+                w.states.insert(s.clone(), (SessionState::Ended, Some(w.now)));
                 w.waits.retain(|(x, _)| *x != s);
                 let dirty = w.dirty.clone();
                 w.leases.retain_mut(|l| {
@@ -301,12 +307,14 @@ fn run(seed: u64, steps: usize) {
                         l.facts.state = LeaseState::Orphaned;
                         return true;
                     }
-                    false
+                    is_clear
                 });
-                format!("{s} end")
+                if is_clear { format!("{s} clear-end") } else { format!("{s} end") }
             }
             7 => {
-                w.idle.insert(s.clone());
+                if w.session_state(&s).0.is_live() {
+                    w.states.insert(s.clone(), (SessionState::Idle, None));
+                }
                 format!("{s} stop")
             }
             8 => {
@@ -318,7 +326,7 @@ fn run(seed: u64, steps: usize) {
             _ => {
                 // Wait for paths, unless it would close a cycle.
                 let wants = vec![(r.pick(FILES).to_string(), false)];
-                if !w.ended.contains(&s) && !w.waits.iter().any(|(x, _)| *x == s) {
+                if w.session_state(&s).0.is_live() && !w.waits.iter().any(|(x, _)| *x == s) {
                     w.active(&s);
                     w.waits.push((s.clone(), wants.clone()));
                     if wait::cycle_through(&w.graph(), &s).is_some() {

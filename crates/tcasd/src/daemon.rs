@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tcas_core::abspath;
 use tcas_core::config::GlobalConfig;
 use tcas_core::exempt::ExemptDir;
+use tcas_core::lease::{LeaseState, SessionState};
 use tcas_core::proto::code;
 use tcas_sys::fsys;
 use tcas_sys::home::Home;
@@ -227,8 +228,8 @@ pub fn identify(
             let aliased: Option<String> = c
                 .query_row(
                     "SELECT a.parent FROM session_alias a JOIN session p ON p.id = a.parent \
-                     WHERE a.alias=?1 AND p.state != 'ended'",
-                    [s],
+                     WHERE a.alias=?1 AND p.state != ?2",
+                    rusqlite::params![s, SessionState::Ended.as_str()],
                     |r| r.get(0),
                 )
                 .ok();
@@ -258,7 +259,7 @@ pub fn identify(
             if !ancestors.is_empty() {
                 let all: Vec<store::SessionRow> = store::sessions(c)?
                     .into_iter()
-                    .filter(|s| s.state != "ended")
+                    .filter(|s| s.state.is_live())
                     .collect();
                 let roots = store::roots(c).unwrap_or_default();
                 let ws_of_path = |p: &str| -> Option<String> {
@@ -352,8 +353,8 @@ pub fn seen(c: &Connection, home: &Home, sid: &str, s: &Seen, now: i64) -> R<Opt
         None => {
             c.execute(
                 "INSERT INTO session(id, harness, state, pid, pid_started_at, cwd, started_at, last_seen_at) \
-                 VALUES(?1,?2,'active',?3,?4,?5,?6,?6)",
-                rusqlite::params![sid, harness_of(sid), pid, pid_at, s.cwd, now],
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",
+                rusqlite::params![sid, harness_of(sid), SessionState::Active.as_str(), pid, pid_at, s.cwd, now],
             )?;
             store::event(c, now, None, Some(sid), "session.started", json!({ "cwd": s.cwd, "via": s.via }))?;
             mark(home, sid);
@@ -366,18 +367,18 @@ pub fn seen(c: &Connection, home: &Home, sid: &str, s: &Seen, now: i64) -> R<Opt
             clear_stalled_for_session(c, sid, now)?;
         }
         Some(row) => {
-            let (keep_pid, keep_at) = if row.state == "ended" && s.pid.is_none() {
+            let (keep_pid, keep_at) = if row.state.is_ended() && s.pid.is_none() {
                 (None, None)
             } else {
                 (pid.or(row.pid), pid_at.or(row.pid_started_at))
             };
             c.execute(
-                "UPDATE session SET state='active', ended_at=NULL, last_seen_at=?2, cwd=COALESCE(?3, cwd), \
+                "UPDATE session SET state=?6, ended_at=NULL, last_seen_at=?2, cwd=COALESCE(?3, cwd), \
                  pid=?4, pid_started_at=?5 WHERE id=?1",
-                rusqlite::params![sid, now, s.cwd, keep_pid, keep_at],
+                rusqlite::params![sid, now, s.cwd, keep_pid, keep_at, SessionState::Active.as_str()],
             )?;
             clear_stalled_for_session(c, sid, now)?;
-            if row.state == "ended" {
+            if row.state.is_ended() {
                 let _ = c.execute("DELETE FROM session_ws WHERE session=?1", [sid]);
                 store::event(c, now, None, Some(sid), "session.resumed", json!({ "cwd": s.cwd, "via": s.via }))?;
                 readopt(c, sid, now)?;
@@ -391,18 +392,20 @@ pub fn seen(c: &Connection, home: &Home, sid: &str, s: &Seen, now: i64) -> R<Opt
 fn clear_stalled_for_session(c: &Connection, sid: &str, now: i64) -> R<()> {
     for l in store::leases_session(c, sid)? {
         if let Some(since) = l.stalled_at {
-            c.execute(
-                "UPDATE lease SET stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?4",
+            let changed = c.execute(
+                "UPDATE lease SET stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?4 AND stalled_at IS NOT NULL",
                 rusqlite::params![l.workspace, l.root, l.path_key, l.is_prefix as i64],
             )?;
-            store::event(
-                c,
-                now,
-                Some(&l.workspace),
-                Some(sid),
-                "lease.unstalled",
-                json!({ "root": l.root, "path": l.path, "stalled_ms": (now - since).max(0), "reason": "active" }),
-            )?;
+            if changed > 0 {
+                store::event(
+                    c,
+                    now,
+                    Some(&l.workspace),
+                    Some(sid),
+                    "lease.unstalled",
+                    json!({ "root": l.root, "path": l.path, "stalled_ms": (now - since).max(0), "reason": "active" }),
+                )?;
+            }
         }
     }
     Ok(())
@@ -411,10 +414,10 @@ fn clear_stalled_for_session(c: &Connection, sid: &str, now: i64) -> R<()> {
 /// Orphaned leases of a session that is back become active again.
 pub fn readopt(c: &Connection, sid: &str, now: i64) -> R<()> {
     for l in store::leases_session(c, sid)? {
-        if l.state == tcas_core::lease::LeaseState::Orphaned {
+        if l.state == LeaseState::Orphaned {
             c.execute(
-                "UPDATE lease SET state='active' WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?4",
-                rusqlite::params![l.workspace, l.root, l.path_key, l.is_prefix as i64],
+                "UPDATE lease SET state=?5, stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?4",
+                rusqlite::params![l.workspace, l.root, l.path_key, l.is_prefix as i64, LeaseState::Active.as_str()],
             )?;
             store::event(c, now, Some(&l.workspace), Some(sid), "lease.readopted", json!({ "root": l.root, "path": l.path }))?;
         }

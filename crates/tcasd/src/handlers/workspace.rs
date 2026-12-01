@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use tcas_core::config::Mode;
 use tcas_core::exempt;
+use tcas_core::lease::SessionState;
 use tcas_core::pathfmt;
 use tcas_core::proto::{OpenResult, OutsideWorktree, RepoView, Request, RootView, WorkspaceView, code};
 use tcas_core::{abspath, relpath};
@@ -53,19 +54,19 @@ pub fn view(env: &Env, ws: &Ws) -> R<WorkspaceView> {
                 abs: ws.abs(&r.root, &r.dir),
             })
             .collect(),
-        sessions: sessions.iter().filter(|s| s.1 != "ended").count(),
+        sessions: sessions.iter().filter(|s| s.1.is_live()).count(),
         leases: leases.len(),
     })
 }
 
 /// Sessions belonging to a workspace: their cwd is in a root, or they hold
 /// leases in it. Returns (id, state).
-pub fn members(env: &Env, ws: &Ws) -> R<Vec<(String, String)>> {
+pub fn members(env: &Env, ws: &Ws) -> R<Vec<(String, SessionState)>> {
     let holders: HashSet<String> = store::leases_ws(env.c, &ws.row.id)?.into_iter().map(|l| l.session).collect();
     let mut out = Vec::new();
     for s in store::sessions(env.c)? {
         let in_root = s.cwd.as_deref().is_some_and(|c| ws.roots.iter().any(|r| abspath::contains(&r.path, c, r.ci)));
-        if in_root && s.state != "ended" || holders.contains(&s.id) {
+        if in_root && s.state.is_live() || holders.contains(&s.id) {
             out.push((s.id, s.state));
         }
     }
@@ -776,7 +777,7 @@ pub fn close(env: &mut Env, req: &Request) -> R<Value> {
             )));
         }
         let others: Vec<String> =
-            members(env, &ws)?.into_iter().filter(|(id, st)| id != me && st != "ended").map(|(id, _)| id).collect();
+            members(env, &ws)?.into_iter().filter(|(id, st)| id != me && st.is_live()).map(|(id, _)| id).collect();
         if !others.is_empty() {
             return Err(Fail::user_only(&format!(
                 "Other sessions are working in workspace \"{}\" ({}); a session cannot close it under them.",

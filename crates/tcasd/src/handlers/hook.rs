@@ -10,7 +10,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 
 use tcas_core::config::Mode;
-use tcas_core::lease::{LeaseState, Source};
+use tcas_core::lease::{CLEAR_HANDOFF_MS, LeaseState, SessionState, Source};
 use tcas_core::protect::{self, ProtectedHit};
 use tcas_core::proto::{HookRequest, HookResponse, HookTool, Outcome, ProcId, Request};
 use tcas_core::{abspath, brief, exempt, guard, lease, relpath, shell};
@@ -105,7 +105,7 @@ fn resolve_subagent(env: &Env, h: &mut HookRequest, raw_sid: &str) -> R<String> 
         if parent_sid != raw_sid
             && let Some(parent) = store::session(env.c, &parent_sid)?
             && parent.harness == h.harness
-            && parent.state != "ended"
+            && parent.state.is_live()
         {
             let pid_ok = match parent.pid {
                 Some(pid) if h.pid > 0 => {
@@ -131,7 +131,7 @@ fn resolve_subagent(env: &Env, h: &mut HookRequest, raw_sid: &str) -> R<String> 
         .query_row("SELECT parent FROM session_alias WHERE alias=?1", [raw_sid], |r| r.get(0))
         .ok();
     if let Some(parent) = existing
-        && store::session(env.c, &parent)?.is_some_and(|s| s.state != "ended")
+        && store::session(env.c, &parent)?.is_some_and(|s| s.state.is_live())
     {
         h.agent = Some(h.session.clone());
         if h.event == "stop" {
@@ -209,7 +209,7 @@ fn resolve_subagent(env: &Env, h: &mut HookRequest, raw_sid: &str) -> R<String> 
             .filter(|s| {
                 s.id != raw_sid
                     && s.harness == h.harness
-                    && s.state != "ended"
+                    && s.state.is_live()
                     && s.pid == Some(h.pid)
                     && s.pid_started_at.is_some_and(|t| (t - h.pid_started_at).abs() <= 1)
                     && (same_cwd(s) || ws_overlap(s))
@@ -357,11 +357,17 @@ fn take_over(env: &Env, sid: &str, h: &HookRequest) -> R<Option<String>> {
     let mut from = Vec::new();
     let mut paths = Vec::new();
     for o in olds {
+        // Reclaim expired active clean/directory leases if the previous ended
+        // session's `/clear` handoff window already elapsed before liveness ran.
+        if o.state.clear_handoff_expired(o.ended_at, env.now, CLEAR_HANDOFF_MS) {
+            engine::expire_ended_session_active_leases(env, &o.id)?;
+        }
         let leases = store::leases_session(env.c, &o.id)?;
         for l in &leases {
+            engine::clear_stalled_mark(env, l, "active")?;
             env.c.execute(
-                "UPDATE lease SET session=?4, state='active' WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
-                params![l.workspace, l.root, l.path_key, sid, l.is_prefix as i64],
+                "UPDATE lease SET session=?4, state=?6, stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
+                params![l.workspace, l.root, l.path_key, sid, l.is_prefix as i64, LeaseState::Active.as_str()],
             )?;
             if let Some(ws) = env.world.ws(&l.workspace) {
                 paths.push(ws.display(&l.root, &l.path, l.is_prefix));
@@ -377,8 +383,11 @@ fn take_over(env: &Env, sid: &str, h: &HookRequest) -> R<Option<String>> {
         env.c.execute("DELETE FROM session_ws WHERE session=?1", [&o.id])?;
         env.c.execute("DELETE FROM read_hint WHERE session=?1 OR holder=?1", [&o.id])?;
         env.c.execute("DELETE FROM wait_notified WHERE waiter=?1 OR holder=?1", [&o.id])?;
-        if o.state != "ended" {
-            env.c.execute("UPDATE session SET state='ended', ended_at=?2 WHERE id=?1", params![o.id, env.now])?;
+        if o.state.is_live() {
+            env.c.execute(
+                "UPDATE session SET state=?2, ended_at=?3 WHERE id=?1",
+                params![o.id, SessionState::Ended.as_str(), env.now],
+            )?;
             env.event(None, Some(&o.id), "session.ended", json!({ "reason": "replaced", "by": sid }))?;
         }
         env.event(None, Some(sid), "session.continued", json!({ "from": o.id, "leases": leases.len() }))?;
@@ -391,43 +400,12 @@ fn take_over(env: &Env, sid: &str, h: &HookRequest) -> R<Option<String>> {
 
 fn session_end(env: &mut Env, sid: &str, h: &HookRequest) -> R<()> {
     let Some(s) = store::session(env.c, sid)? else { return Ok(()) };
-    if s.state == "ended" {
+    if s.state.is_ended() {
         return Ok(());
     }
     let reason = h.source.clone().unwrap_or_else(|| "session_end".into());
     if reason == "clear" {
-        // A new session in the same process follows at once and takes all
-        // the leases over (session_start). Until then nothing is released;
-        // dirty files are orphaned as usual, so they read right if it never
-        // comes.
-        env.c.execute("DELETE FROM open_call WHERE session=?1", [sid])?;
-        reconcile::drop_session(env, sid);
-        env.c.execute("DELETE FROM interest WHERE session=?1", [sid])?;
-        let leases = store::leases_session(env.c, sid)?;
-        for ws in env.world.wss.clone() {
-            let ls: Vec<&store::LeaseRow> = leases.iter().filter(|l| l.workspace == ws.row.id).collect();
-            let dirty = engine::dirty_of(env, &ws, &ls);
-            for l in ls {
-                if !l.is_prefix && dirty.contains(&(l.root.clone(), l.path_key.clone())) {
-                    if let Some(since) = l.stalled_at {
-                        env.event(
-                            Some(&l.workspace),
-                            Some(sid),
-                            "lease.unstalled",
-                            json!({ "root": l.root, "path": l.path, "stalled_ms": (env.now - since).max(0), "reason": "orphaned" }),
-                        )?;
-                    }
-                    env.c.execute(
-                        "UPDATE lease SET state='orphaned', stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=0",
-                        params![l.workspace, l.root, l.path_key],
-                    )?;
-                    env.event(Some(&l.workspace), Some(sid), "lease.orphaned", json!({ "root": l.root, "path": l.path }))?;
-                }
-            }
-        }
-        env.c.execute("UPDATE session SET state='ended', ended_at=?2 WHERE id=?1", params![sid, env.now])?;
-        env.event(None, Some(sid), "session.ended", json!({ "reason": "clear" }))?;
-        return Ok(());
+        return engine::end_session_for_clear(env, sid);
     }
     engine::end_session(env, sid, &reason)
 }
@@ -473,7 +451,10 @@ fn stop(env: &mut Env, sid: &str, h: &HookRequest) -> R<HookResponse> {
         env.c.execute("DELETE FROM open_call WHERE session=?1 AND agent IS NULL AND background_id IS NULL", [sid])?;
         queue_hints(env, sid, said)?;
     }
-    env.c.execute("UPDATE session SET state='idle', turn=turn+1 WHERE id=?1 AND state!='ended'", [sid])?;
+    env.c.execute(
+        "UPDATE session SET state=?2, turn=turn+1 WHERE id=?1 AND state!=?3",
+        params![sid, SessionState::Idle.as_str(), SessionState::Ended.as_str()],
+    )?;
     Ok(HookResponse::default())
 }
 
@@ -755,7 +736,7 @@ fn read_hints(env: &Env, sid: &str, paths: &[String]) -> R<Vec<String>> {
                 params![sid, m.ws, m.root, interest_path],
             )?;
             let hs = store::session(env.c, &holder)?;
-            let ended = l.state == LeaseState::Orphaned || hs.as_ref().is_some_and(|s| s.state == "ended");
+            let ended = l.state == LeaseState::Orphaned || hs.as_ref().is_some_and(|s| s.state.is_ended());
             let (brief_text, from_user) = match (&l.brief, hs.as_ref().and_then(|s| s.brief.as_ref())) {
                 (Some(b), _) => (Some(b.as_str()), l.source == Source::Grant),
                 (None, Some(b)) => (Some(b.as_str()), false),
@@ -894,19 +875,21 @@ fn touch(env: &Env, sid: &str, paths: &[String]) -> R<()> {
         let rel = abspath::relative(&root.path, p);
         let key = relpath::key(&rel, root.ci);
         let is_dir = Path::new(p).is_dir();
-        for l in &mine {
+        for (idx, l) in mine.iter().enumerate() {
             if l.workspace != ws.row.id || l.root != root.name {
                 continue;
             }
             if lease::covers(&l.path_key, l.is_prefix, &key, is_dir) || is_dir && relpath::contains(&key, &l.path_key) {
-                hit.insert((l.workspace.clone(), l.root.clone(), l.path_key.clone(), l.is_prefix));
+                hit.insert(idx);
             }
         }
     }
-    for (w, r, k, is_prefix) in hit {
+    for idx in hit {
+        let l = &mine[idx];
+        engine::clear_stalled_mark(env, l, "active")?;
         env.c.execute(
-            "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
-            params![w, r, k, env.now, is_prefix as i64],
+            "UPDATE lease SET touched_at=?4, stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
+            params![l.workspace, l.root, l.path_key, env.now, l.is_prefix as i64],
         )?;
     }
     Ok(())

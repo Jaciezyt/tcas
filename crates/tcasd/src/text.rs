@@ -8,6 +8,7 @@ use serde_json::Value;
 use tcas_core::brief;
 use tcas_core::config::Mode;
 use tcas_core::human::{self, short_session};
+use tcas_core::lease::SessionState;
 use tcas_core::pathfmt::{self, shell_quote};
 use tcas_core::proto::{AcquireResult, BlockerView, Outcome, PathRef};
 use tcas_sys::clock;
@@ -85,7 +86,7 @@ pub fn denial(v: &Viewer, r: &AcquireResult, ended_at: impl Fn(&str) -> Option<i
     for b in &r.blockers {
         let l = &b.lease;
         let who = short_session(&l.session);
-        if b.reason == "orphaned" || l.holder_state == "ended" {
+        if b.reason == "orphaned" || SessionState::parse(&l.holder_state) == Some(SessionState::Ended) {
             let dirty = matches!(b.reason.as_str(), "orphaned" | "uncommitted");
             needs_user = needs_user || dirty;
             let when = ended_at(&l.session).map(|t| format!(", ended {}", clock::short(t, v.now))).unwrap_or_default();

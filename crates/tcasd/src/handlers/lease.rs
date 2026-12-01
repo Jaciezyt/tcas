@@ -18,7 +18,7 @@ use super::{args, notify_freed, with_tx_inner_freed};
 use crate::daemon::{Caller, Daemon, Fail, R};
 use crate::engine::{self, AcqReq, Ctx, Env};
 use crate::store::{self, LeaseRow};
-use crate::waits::{self, WaitEntry};
+use crate::waits::{self, WaitCompensation, WaitEntry};
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -67,7 +67,7 @@ pub fn acquire(env: &mut Env, req: &Request) -> R<Value> {
     {
         let paths: Vec<String> = acq.result.granted.iter().map(|g| g.path.display.clone()).collect();
         for (member, state) in super::workspace::members(env, ws)? {
-            if member != sid && state != "ended" {
+            if member != sid && state.is_live() {
                 env.notice(
                     &member,
                     "lease.started",
@@ -107,10 +107,15 @@ fn peer_closed(stream: &UnixStream) -> bool {
 
 /// `lease.wait`: the response is sent when the wait ends (leases.md section 7).
 /// `d.waits()` is never held across database transactions or `git` subprocesses.
-pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> {
+/// When granting, returns an optional [`WaitCompensation`] so the socket layer
+/// can also roll back the grant if writing the reply fails with broken pipe.
+pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<(Value, Option<WaitCompensation>)> {
     let a: WaitArgs = args(req)?;
+    if peer_closed(stream) {
+        return Err(Fail::new("cancelled", "the client went away"));
+    }
     let summary = d.waits().summary();
-    let ((sid, acq, deadline, started_at, cwd, brief_sanitized, holder_keys, turn), freed) =
+    let ((sid, acq, deadline, started_at, granted_at, granted_event_seq, cwd, brief_sanitized, holder_keys, turn), freed) =
         with_tx_inner_freed(d, req, summary, |env| {
             let sid = env.caller.require_session("tcas lease wait")?.to_string();
             let turn = engine::session_turn(env.c, &sid);
@@ -135,14 +140,18 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
             let timeout_ms = tcas_sys::clock::secs_to_ms(a.timeout.unwrap_or(def).min(max));
             let started_at = a.started_at.filter(|s| *s <= env.now).unwrap_or(env.now);
             let deadline = started_at.saturating_add(timeout_ms);
-            if acq.result.outcome == Outcome::Granted && !acq.result.wanted.is_empty() {
-                env.event(
+            let granted_event_seq = if acq.result.outcome == Outcome::Granted && !acq.result.wanted.is_empty() {
+                Some(store::event_id(
+                    env.c,
+                    env.now,
                     acq.ws.as_deref(),
                     Some(&sid),
                     "wait.granted",
                     json!({ "paths": acq.result.wanted.iter().map(|p| p.display.clone()).collect::<Vec<_>>(), "waited_ms": (env.now - started_at).max(0), "turn": turn }),
-                )?;
-            }
+                )?)
+            } else {
+                None
+            };
             let holder_keys: Vec<(String, tcas_core::proto::PathRef, String)> = acq
                 .holders
                 .iter()
@@ -152,7 +161,7 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
                     (h.clone(), held.clone(), k)
                 })
                 .collect();
-            Ok((sid, acq, deadline, started_at, env.cwd.clone(), brief_sanitized, holder_keys, turn))
+            Ok((sid, acq, deadline, started_at, env.now, granted_event_seq, env.cwd.clone(), brief_sanitized, holder_keys, turn))
         })?;
     notify_freed(d, freed);
 
@@ -161,14 +170,25 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
     let mut result = acq.result;
     if result.outcome != Outcome::Denied {
         if result.outcome == Outcome::Granted {
+            let wanted: Vec<String> = result.wanted.iter().map(|p| p.display.clone()).collect();
+            let comp = WaitCompensation {
+                ws_id: ws_id.clone(),
+                session: sid.clone(),
+                newly_granted: waits::newly_granted_from(&result),
+                granted_at: Some(granted_at),
+                notice_id: None,
+                event_seq: granted_event_seq,
+                wanted,
+                started_at,
+            };
             if peer_closed(stream) {
-                let newly = waits::newly_granted_from(&result);
-                waits::compensate_wait_grant(d, &ws_id, &sid, &newly);
+                waits::compensate_wait_grant(d, &comp, true);
                 return Err(Fail::new("cancelled", "the client went away"));
             }
             result.waited_ms = Some((now - started_at).max(0));
+            return Ok((serde_json::to_value(result).unwrap(), Some(comp)));
         }
-        return Ok(serde_json::to_value(result).unwrap());
+        return Ok((serde_json::to_value(result).unwrap(), None));
     }
 
     if now >= deadline {
@@ -184,7 +204,7 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
             json!({ "paths": result.wanted.iter().map(|p| p.display.clone()).collect::<Vec<_>>(), "waited_ms": (now - started_at).max(0), "turn": turn }),
         );
         let _ = store::notice(&conn, now, &sid, "wait.timeout", json!({ "workspace": ws_id, "result": result }));
-        return Ok(serde_json::to_value(result).unwrap());
+        return Ok((serde_json::to_value(result).unwrap(), None));
     }
 
     // Snapshot HEAD commit hashes without holding `d.waits()` or `d.db()`.
@@ -243,7 +263,7 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
                 json!({ "paths": r.wanted.iter().map(|p| p.display.clone()).collect::<Vec<_>>(), "waited_ms": 0, "cycle": r.cycle, "at": "registration", "turn": turn }),
             )?;
             let _ = store::notice(&conn, now, &sid, "wait.deadlock", json!({ "workspace": ws_id, "result": r }));
-            return Ok(serde_json::to_value(r).unwrap());
+            return Ok((serde_json::to_value(r).unwrap(), None));
         }
         Ok(id) => id,
     };
@@ -260,7 +280,7 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
         )?;
         let mut by_holder: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (holder, held, held_key) in &holder_keys {
-            if store::session(&conn, holder)?.is_none_or(|s| s.state == "ended") {
+            if store::session(&conn, holder)?.is_none_or(|s| s.state.is_ended()) {
                 continue;
             }
             let inserted = conn.execute(
@@ -293,23 +313,25 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
 
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(r) => {
-                if r.outcome == Outcome::Granted && peer_closed(stream) {
-                    let newly = waits::newly_granted_from(&r);
-                    waits::compensate_wait_grant(d, &ws_id, &sid, &newly);
-                    let now = tcas_sys::clock::now_ms();
-                    let conn = d.db();
-                    let _ = store::event(
-                        &conn,
-                        now,
-                        Some(&ws_id),
-                        Some(&sid),
-                        "wait.cancelled",
-                        json!({ "paths": wanted_displays, "waited_ms": (now - started_at).max(0) }),
-                    );
-                    return Err(Fail::new("cancelled", "the client went away"));
+            Ok(msg) => {
+                if msg.result.outcome == Outcome::Granted {
+                    let comp = WaitCompensation {
+                        ws_id: ws_id.clone(),
+                        session: sid.clone(),
+                        newly_granted: waits::newly_granted_from(&msg.result),
+                        granted_at: msg.granted_at,
+                        notice_id: msg.notice_id,
+                        event_seq: msg.event_seq,
+                        wanted: wanted_displays.clone(),
+                        started_at,
+                    };
+                    if peer_closed(stream) {
+                        waits::compensate_wait_grant(d, &comp, true);
+                        return Err(Fail::new("cancelled", "the client went away"));
+                    }
+                    return Ok((serde_json::to_value(msg.result).unwrap(), Some(comp)));
                 }
-                return Ok(serde_json::to_value(r).unwrap());
+                return Ok((serde_json::to_value(msg.result).unwrap(), None));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Fail::new("retry", "the wait was dropped; register it again")),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -326,20 +348,20 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<Value> 
                             "wait.cancelled",
                             json!({ "paths": w.wanted, "waited_ms": (now - w.started_at).max(0) }),
                         );
-                    } else if let Ok(r) = rx.try_recv()
-                        && r.outcome == Outcome::Granted
+                    } else if let Ok(msg) = rx.try_recv()
+                        && msg.result.outcome == Outcome::Granted
                     {
-                        let newly = waits::newly_granted_from(&r);
-                        waits::compensate_wait_grant(d, &ws_id, &sid, &newly);
-                        let conn = d.db();
-                        let _ = store::event(
-                            &conn,
-                            now,
-                            Some(&ws_id),
-                            Some(&sid),
-                            "wait.cancelled",
-                            json!({ "paths": wanted_displays, "waited_ms": (now - started_at).max(0) }),
-                        );
+                        let comp = WaitCompensation {
+                            ws_id: ws_id.clone(),
+                            session: sid.clone(),
+                            newly_granted: waits::newly_granted_from(&msg.result),
+                            granted_at: msg.granted_at,
+                            notice_id: msg.notice_id,
+                            event_seq: msg.event_seq,
+                            wanted: wanted_displays.clone(),
+                            started_at,
+                        };
+                        waits::compensate_wait_grant(d, &comp, true);
                     }
                     return Err(Fail::new("cancelled", "the client went away"));
                 }
@@ -586,7 +608,7 @@ pub fn grant(env: &mut Env, req: &Request) -> R<Value> {
     let a: GrantArgs = args(req)?;
     env.caller.require_user("tcas lease grant")?;
     let s = engine::find_session(env.c, &a.session)?;
-    if s.state == "ended" {
+    if s.state.is_ended() {
         return Err(Fail::refused(format!("session {} has ended", s.id)));
     }
     if a.paths.is_empty() {
@@ -622,7 +644,7 @@ pub fn transfer(env: &mut Env, req: &Request) -> R<Value> {
     let a: TransferArgs = args(req)?;
     env.caller.require_user("tcas lease transfer")?;
     let to = engine::find_session(env.c, &a.to)?;
-    if to.state == "ended" {
+    if to.state.is_ended() {
         return Err(Fail::refused(format!("session {} has ended", to.id)));
     }
     let mut not_held = Vec::new();
@@ -717,19 +739,12 @@ pub fn transfer(env: &mut Env, req: &Request) -> R<Value> {
     let mut moved = Vec::new();
     for l in plan {
         let ws = env.world.ws(&l.workspace).cloned().ok_or_else(|| Fail::bad("workspace vanished"))?;
-        if let Some(since) = l.stalled_at {
-            env.event(
-                Some(&l.workspace),
-                Some(&l.session),
-                "lease.unstalled",
-                json!({ "root": l.root, "path": l.path, "stalled_ms": (env.now - since).max(0), "reason": "transferred" }),
-            )?;
-        }
+        engine::clear_stalled_mark(env, &l, "transferred")?;
         engine::clear_holder_hints(env.c, &l.workspace, &l.root, &l.path_key, &l.session, l.is_prefix)?;
         env.c.execute(
-            "UPDATE lease SET session=?4, state='active', touched_at=?5, edited_at=NULL, stalled_at=NULL \
+            "UPDATE lease SET session=?4, state=?7, touched_at=?5, edited_at=NULL, stalled_at=NULL \
              WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?6",
-            params![l.workspace, l.root, l.path_key, to.id, env.now, l.is_prefix as i64],
+            params![l.workspace, l.root, l.path_key, to.id, env.now, l.is_prefix as i64, LeaseState::Active.as_str()],
         )?;
         let disp = ws.display(&l.root, &l.path, l.is_prefix);
         env.event(
@@ -742,7 +757,7 @@ pub fn transfer(env: &mut Env, req: &Request) -> R<Value> {
                 "is_prefix": l.is_prefix,
                 "from": l.session,
                 "to": to.id,
-                "was": if l.state == LeaseState::Orphaned { "orphaned" } else { "active" },
+                "was": l.state.as_str(),
             }),
         )?;
         env.notice(&l.session, "lease.transferred_away", json!({ "workspace": ws.row.id, "path": disp, "to": to.id }))?;

@@ -28,16 +28,27 @@ pub fn args<T: DeserializeOwned>(req: &Request) -> R<T> {
 }
 
 pub fn dispatch(d: &'static Daemon, req: Request, stream: &UnixStream) -> Response {
+    dispatch_with_cleanup(d, req, stream).0
+}
+
+pub fn dispatch_with_cleanup(
+    d: &'static Daemon,
+    req: Request,
+    stream: &UnixStream,
+) -> (Response, Option<crate::waits::WaitCompensation>) {
     if req.v != VERSION {
-        return Response::err(
-            code::VERSION_MISMATCH,
-            format!("tcas speaks protocol {} but tcasd speaks {VERSION}; install matching versions", req.v),
+        return (
+            Response::err(
+                code::VERSION_MISMATCH,
+                format!("tcas speaks protocol {} but tcasd speaks {VERSION}; install matching versions", req.v),
+            ),
+            None,
         );
     }
-    let out = match req.op.as_str() {
+    let out: R<(Value, Option<crate::waits::WaitCompensation>)> = match req.op.as_str() {
         "lease.wait" => lease::wait(d, &req, stream),
-        "daemon.stop" => info::daemon_stop(d, &req),
-        "stats" => stats::handle(d, &req),
+        "daemon.stop" => info::daemon_stop(d, &req).map(|v| (v, None)),
+        "stats" => stats::handle(d, &req).map(|v| (v, None)),
         op => {
             let op = op.to_string();
             with_tx(d, &req, |env| match op.as_str() {
@@ -72,15 +83,19 @@ pub fn dispatch(d: &'static Daemon, req: Request, stream: &UnixStream) -> Respon
                 "git_hooks.status" => git::hooks_status(env, &req),
                 other => Err(Fail::bad(format!("unknown operation {other:?}"))),
             })
+            .map(|v| (v, None))
         }
     };
     match out {
-        Ok(v) => Response::ok(v),
-        Err(f) => Response {
-            ok: false,
-            result: None,
-            error: Some(ErrorBody { code: f.code, message: f.message, detail: f.detail }),
-        },
+        Ok((v, cleanup)) => (Response::ok(v), cleanup),
+        Err(f) => (
+            Response {
+                ok: false,
+                result: None,
+                error: Some(ErrorBody { code: f.code, message: f.message, detail: f.detail }),
+            },
+            None,
+        ),
     }
 }
 
@@ -197,7 +212,7 @@ fn notify_freed_db(d: &Daemon, freed: Vec<Freed>) -> R<()> {
             if int_session == f.releaser
                 || int_session == f.holder
                 || covered_by_self
-                || store::session(&tx, &int_session)?.is_none_or(|s| s.state == "ended")
+                || store::session(&tx, &int_session)?.is_none_or(|s| s.state.is_ended())
             {
                 tx.execute(
                     "DELETE FROM interest WHERE session=?1 AND workspace=?2 AND root=?3 AND path=?4 AND kind=?5",

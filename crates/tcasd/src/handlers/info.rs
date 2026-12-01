@@ -162,7 +162,7 @@ fn session_view(env: &Env, s: &store::SessionRow, lviews: &[tcas_core::proto::Le
     SessionView {
         id: s.id.clone(),
         harness: s.harness.clone(),
-        state: s.state.clone(),
+        state: s.state.as_str().into(),
         title: if env.caller.is_user() { s.title.clone() } else { None },
         brief: s.brief.clone(),
         started_at: s.started_at,
@@ -188,7 +188,7 @@ pub fn session_list(env: &mut Env, req: &Request) -> R<Value> {
     let lviews = views(env, &leases)?;
     let mut out = Vec::new();
     for s in store::sessions(env.c)? {
-        if !a.all && s.state == "ended" && !holders.contains(s.id.as_str()) {
+        if !a.all && s.state.is_ended() && !holders.contains(s.id.as_str()) {
             continue;
         }
         out.push(session_view(env, &s, &lviews));
@@ -394,7 +394,7 @@ pub fn log(env: &mut Env, req: &Request) -> R<Value> {
 }
 
 fn daemon_status_view(env: &Env) -> R<DaemonStatus> {
-    let sessions = store::sessions(env.c)?.iter().filter(|s| s.state != "ended").count();
+    let sessions = store::sessions(env.c)?.iter().filter(|s| s.state.is_live()).count();
     Ok(DaemonStatus {
         pid: env.d.pid,
         version: env!("CARGO_PKG_VERSION").into(),

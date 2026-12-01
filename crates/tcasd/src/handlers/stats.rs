@@ -835,6 +835,8 @@ fn compute(env: &mut Env, req: &Request, active_waits: &[(String, String, Vec<St
     // and currently waiting sessions.
     if until_ms >= env.now - 1000 {
         let cur_leases = store::leases_ws(env.c, &ws.row.id)?;
+        let ctx = engine::Ctx::load(env.c)?;
+        let threshold_ms = tcas_sys::clock::secs_to_ms(ws.cfg.lease.stalled_after_secs);
         let file_refs: Vec<&store::LeaseRow> = cur_leases.iter().filter(|l| !l.is_prefix).collect();
         let dirty_now = if file_refs.is_empty() { HashSet::new() } else { engine::dirty_of(env, &ws, &file_refs) };
 
@@ -876,11 +878,19 @@ fn compute(env: &mut Env, req: &Request, active_waits: &[(String, String, Vec<St
                     orphan_samples.push((until_ms - start).max(0));
                 }
             }
-            if let Some(stalled_since) = l.stalled_at {
+            if engine::is_lease_stalled(env, &ws, &ctx, l, is_dirty) {
+                let fallback_since = l.stalled_at.unwrap_or_else(|| {
+                    let last_seen = ctx
+                        .sessions
+                        .get(&l.session)
+                        .map(|s| s.last_seen_at)
+                        .unwrap_or_else(|| env.now.saturating_sub(threshold_ms));
+                    tcas_core::lease::stalled_since(last_seen, env.now, threshold_ms)
+                });
                 let start = open_stalled
                     .remove(&(l.root.clone(), l.path_key.clone()))
                     .map(|(_, s)| s)
-                    .unwrap_or(stalled_since);
+                    .unwrap_or(fallback_since);
                 if start <= until_ms {
                     out.stalled.current += 1;
                     stalled_samples.push((until_ms - start).max(0));

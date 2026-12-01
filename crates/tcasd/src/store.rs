@@ -6,7 +6,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
 
-use tcas_core::lease::{LeaseState, Source};
+use tcas_core::lease::{LeaseState, SessionState, Source};
 use tcas_core::proto::EventView;
 
 pub const SCHEMA_VERSION: i64 = 1;
@@ -183,7 +183,7 @@ pub struct RepoRow {
 pub struct SessionRow {
     pub id: String,
     pub harness: String,
-    pub state: String,
+    pub state: SessionState,
     pub pid: Option<i32>,
     pub pid_started_at: Option<i64>,
     pub cwd: Option<String>,
@@ -214,6 +214,9 @@ pub struct LeaseRow {
     pub touched_at: i64,
     pub committed_at: Option<i64>,
     pub edited_at: Option<i64>,
+    /// Event-deduplication watermark timestamp for the most recently emitted
+    /// `lease.stalled` event. Not a source of truth for whether a lease is
+    /// stalled (always derived via `tcas_core::lease::is_stalled`).
     pub stalled_at: Option<i64>,
 }
 
@@ -293,10 +296,16 @@ const SESSION_COLS: &str =
     "id, harness, state, pid, pid_started_at, cwd, title, brief, broadcast_brief, started_at, last_seen_at, ended_at, suggested_at, turn";
 
 fn session_row(r: &Row) -> rusqlite::Result<SessionRow> {
+    let state: String = r.get(2)?;
+    let ended_at: Option<i64> = r.get(11)?;
     Ok(SessionRow {
         id: r.get(0)?,
         harness: r.get(1)?,
-        state: r.get(2)?,
+        state: SessionState::parse(&state).unwrap_or(if ended_at.is_some() {
+            SessionState::Ended
+        } else {
+            SessionState::Active
+        }),
         pid: r.get(3)?,
         pid_started_at: r.get(4)?,
         cwd: r.get(5)?,
@@ -305,7 +314,7 @@ fn session_row(r: &Row) -> rusqlite::Result<SessionRow> {
         broadcast_brief: r.get(8)?,
         started_at: r.get(9)?,
         last_seen_at: r.get(10)?,
-        ended_at: r.get(11)?,
+        ended_at,
         suggested_at: r.get(12)?,
         turn: r.get::<_, Option<i64>>(13)?.unwrap_or(0),
     })
@@ -402,6 +411,18 @@ pub fn event(
     event_agent(c, at, ws, session, None, kind, payload)
 }
 
+pub fn event_id(
+    c: &Connection,
+    at: i64,
+    ws: Option<&str>,
+    session: Option<&str>,
+    kind: &str,
+    payload: Value,
+) -> rusqlite::Result<i64> {
+    event_agent(c, at, ws, session, None, kind, payload)?;
+    Ok(c.last_insert_rowid())
+}
+
 pub fn event_agent(
     c: &Connection,
     at: i64,
@@ -419,11 +440,16 @@ pub fn event_agent(
 }
 
 pub fn notice(c: &Connection, at: i64, session: &str, kind: &str, body: Value) -> rusqlite::Result<()> {
+    let _ = notice_id(c, at, session, kind, body)?;
+    Ok(())
+}
+
+pub fn notice_id(c: &Connection, at: i64, session: &str, kind: &str, body: Value) -> rusqlite::Result<i64> {
     c.execute(
         "INSERT INTO notice(session, kind, body, created_at) VALUES(?1,?2,?3,?4)",
         params![session, kind, body.to_string(), at],
     )?;
-    Ok(())
+    Ok(c.last_insert_rowid())
 }
 
 pub struct EventFilter<'a> {
@@ -544,6 +570,28 @@ mod tests {
         let rem = leases_ws(&conn, "w").unwrap();
         assert_eq!(rem.len(), 1);
         assert!(!rem[0].is_prefix);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_state_persists_and_parses_compatibly() {
+        let dir = Path::new("/tmp").join(format!("tcas-session-state-{}-{}", std::process::id(), tcas_sys::clock::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = open(&dir.join("tcas.db")).unwrap();
+        for (id, raw, ended_at, expected) in [
+            ("s1", "active", None, SessionState::Active),
+            ("s2", "idle", None, SessionState::Idle),
+            ("s3", "ended", Some(50i64), SessionState::Ended),
+        ] {
+            conn.execute(
+                "INSERT INTO session(id, harness, state, started_at, last_seen_at, ended_at) VALUES(?1,'claude',?2,1,1,?3)",
+                params![id, raw, ended_at],
+            )
+            .unwrap();
+            let row = session(&conn, id).unwrap().expect("session row");
+            assert_eq!(row.state, expected);
+            assert_eq!(row.state.as_str(), raw);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

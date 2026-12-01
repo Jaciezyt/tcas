@@ -9,7 +9,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
 use tcas_core::acquire::{self as dec, Held, Want};
-use tcas_core::lease::{self, HolderFacts, LeaseFacts, LeaseState, Limits, Source, Why, Yield};
+use tcas_core::lease::{
+    self, CLEAR_HANDOFF_MS, HolderFacts, LeaseFacts, LeaseState, Limits, SessionState, Source, StalledFacts, Why, Yield,
+};
 use tcas_core::proto::{AcquireResult, BlockerView, Granted, LeaseView, Outcome, PathRef, TooBig, UnmanagedReason};
 use tcas_core::{abspath, brief, relpath};
 
@@ -98,6 +100,7 @@ pub fn limits(ws: &Ws) -> Limits {
     Limits {
         explicit_idle_ms: tcas_sys::clock::secs_to_ms(ws.cfg.lease.explicit_idle_secs),
         waited_grace_ms: tcas_sys::clock::secs_to_ms(ws.cfg.lease.waited_grace_secs),
+        clear_handoff_ms: CLEAR_HANDOFF_MS,
     }
 }
 
@@ -198,8 +201,8 @@ impl Ctx {
         let s = self.sessions.get(&l.session);
         let window = tcas_sys::clock::secs_to_ms(ws.cfg.bash.background_window_secs);
         HolderFacts {
-            ended: s.is_none_or(|s| s.state == "ended"),
-            turn_ended: s.is_some_and(|s| s.state == "idle"),
+            state: s.map(|s| s.state).unwrap_or(SessionState::Ended),
+            ended_at: s.and_then(|s| s.ended_at),
             busy: busy(self.calls.get(&l.session), &ws.abs(&l.root, &l.path), l.is_prefix, ws.ci(&l.root), now, window),
         }
     }
@@ -257,6 +260,106 @@ pub fn tracked_under(env: &Env, ws: &Ws, root: &str, rel_dir: &str) -> Vec<Strin
 }
 
 // ---------------------------------------------------------------------------
+// Derived stalled state (single source of truth) and watermark helpers
+
+pub fn stalled_facts(env: &Env, ws: &Ws, ctx: &Ctx, l: &LeaseRow, dirty: bool) -> StalledFacts {
+    let s = ctx.sessions.get(&l.session);
+    let window = tcas_sys::clock::secs_to_ms(ws.cfg.bash.background_window_secs);
+    let has_call = ctx.calls.get(&l.session).is_some_and(|cs| {
+        cs.iter().any(|c| c.kind == "edit" || !c.background || env.now.saturating_sub(c.opened_at) < window)
+    });
+    StalledFacts {
+        lease_state: l.state,
+        is_prefix: l.is_prefix,
+        in_repo: l.repo.is_some(),
+        dirty,
+        holder_state: s.map(|s| s.state).unwrap_or(SessionState::Ended),
+        holder_last_seen_at: s.map(|s| s.last_seen_at).unwrap_or(env.now),
+        holder_has_call: has_call,
+        holder_waiting: env.waiting.contains_key(&l.session),
+    }
+}
+
+/// Pure single source of truth for whether lease `l` is currently stalled.
+pub fn is_lease_stalled(env: &Env, ws: &Ws, ctx: &Ctx, l: &LeaseRow, dirty: bool) -> bool {
+    let threshold_ms = tcas_sys::clock::secs_to_ms(ws.cfg.lease.stalled_after_secs);
+    lease::is_stalled(&stalled_facts(env, ws, ctx, l, dirty), env.now, threshold_ms)
+}
+
+/// Whether lease `l` would be stalled if its file has uncommitted changes.
+pub fn may_be_stalled_if_dirty(env: &Env, ws: &Ws, ctx: &Ctx, l: &LeaseRow) -> bool {
+    let threshold_ms = tcas_sys::clock::secs_to_ms(ws.cfg.lease.stalled_after_secs);
+    lease::may_be_stalled(&stalled_facts(env, ws, ctx, l, false), env.now, threshold_ms)
+}
+
+/// Clears the `lease.stalled` event-deduplication watermark on `l` and emits
+/// `lease.unstalled` if it was set.
+pub fn clear_stalled_mark(env: &Env, l: &LeaseRow, reason: &str) -> R<()> {
+    if let Some(since) = l.stalled_at {
+        let changed = env.c.execute(
+            "UPDATE lease SET stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?4 AND stalled_at IS NOT NULL",
+            params![l.workspace, l.root, l.path_key, l.is_prefix as i64],
+        )?;
+        if changed > 0 {
+            env.event(
+                Some(&l.workspace),
+                Some(&l.session),
+                "lease.unstalled",
+                json!({ "root": l.root, "path": l.path, "stalled_ms": (env.now - since).max(0), "reason": reason }),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Synchronizes `l.stalled_at` (event-deduplication watermark only) with the
+/// pure derived [`is_lease_stalled`] predicate, emitting `lease.stalled` or
+/// `lease.unstalled` on transitions. Returns the derived `stalled` boolean.
+pub fn sync_lease_stalled_mark(env: &Env, ws: &Ws, ctx: &Ctx, l: &LeaseRow, dirty: bool) -> R<bool> {
+    let threshold_ms = tcas_sys::clock::secs_to_ms(ws.cfg.lease.stalled_after_secs);
+    let stalled_now = is_lease_stalled(env, ws, ctx, l, dirty);
+    match (l.stalled_at, stalled_now) {
+        (None, true) => {
+            let last_seen = ctx
+                .sessions
+                .get(&l.session)
+                .map(|s| s.last_seen_at)
+                .unwrap_or_else(|| env.now.saturating_sub(threshold_ms));
+            let since = lease::stalled_since(last_seen, env.now, threshold_ms);
+            let changed = env.c.execute(
+                "UPDATE lease SET stalled_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5 AND stalled_at IS NULL",
+                params![l.workspace, l.root, l.path_key, since, l.is_prefix as i64],
+            )?;
+            if changed > 0 {
+                env.event(
+                    Some(&l.workspace),
+                    Some(&l.session),
+                    "lease.stalled",
+                    json!({ "root": l.root, "path": l.path, "since": since }),
+                )?;
+            }
+        }
+        (Some(since), false) => {
+            let changed = env.c.execute(
+                "UPDATE lease SET stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?4 AND stalled_at IS NOT NULL",
+                params![l.workspace, l.root, l.path_key, l.is_prefix as i64],
+            )?;
+            if changed > 0 {
+                let reason = if !dirty { "clean" } else { "active" };
+                env.event(
+                    Some(&l.workspace),
+                    Some(&l.session),
+                    "lease.unstalled",
+                    json!({ "root": l.root, "path": l.path, "stalled_ms": (env.now - since).max(0), "reason": reason }),
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(stalled_now)
+}
+
+// ---------------------------------------------------------------------------
 // Views
 
 pub fn lease_view(env: &Env, ws: &Ws, l: &LeaseRow, ctx: &Ctx, dirty: Option<bool>) -> LeaseView {
@@ -266,18 +369,9 @@ pub fn lease_view(env: &Env, ws: &Ws, l: &LeaseRow, ctx: &Ctx, dirty: Option<boo
         (None, Some(b)) => (Some(b), true),
         (None, None) => (None, false),
     };
-    let holder_state = s.map(|s| s.state.clone()).unwrap_or_else(|| "ended".into());
-    let idle_ms = s.map(|s| env.now - s.last_seen_at).unwrap_or(0);
-    let window = tcas_sys::clock::secs_to_ms(ws.cfg.bash.background_window_secs);
-    let has_call = ctx.calls.get(&l.session).is_some_and(|cs| {
-        cs.iter().any(|c| c.kind == "edit" || !c.background || env.now - c.opened_at < window)
-    });
-    let stalled = dirty == Some(true)
-        && l.state == LeaseState::Active
-        && holder_state != "ended"
-        && idle_ms > tcas_sys::clock::secs_to_ms(ws.cfg.lease.stalled_after_secs)
-        && !has_call
-        && !env.waiting.contains_key(&l.session);
+    let holder_state = s.map(|s| s.state).unwrap_or(SessionState::Ended);
+    let idle_ms = s.map(|s| env.now.saturating_sub(s.last_seen_at)).unwrap_or(0);
+    let stalled = is_lease_stalled(env, ws, ctx, l, dirty == Some(true));
     let v = lease::verdict(&facts(l), &ctx.holder(ws, l, env.now), env.now, &limits(ws));
     let yields = match (v.yields, v.why) {
         (Yield::Never, _) => "",
@@ -297,7 +391,7 @@ pub fn lease_view(env: &Env, ws: &Ws, l: &LeaseRow, ctx: &Ctx, dirty: Option<boo
         committed_at: l.committed_at,
         dirty,
         stalled,
-        holder_state,
+        holder_state: holder_state.as_str().into(),
         holder_idle_ms: idle_ms,
         holder_title: if env.caller.is_user() { s.and_then(|s| s.title.clone()) } else { None },
         files: None,
@@ -415,6 +509,16 @@ fn yield_reason(why: Why) -> &'static str {
     }
 }
 
+fn orphan_lease(env: &Env, sid: &str, l: &LeaseRow) -> R<()> {
+    clear_stalled_mark(env, l, "orphaned")?;
+    env.c.execute(
+        "UPDATE lease SET state=?4, stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=0",
+        params![l.workspace, l.root, l.path_key, LeaseState::Orphaned.as_str()],
+    )?;
+    env.event(Some(&l.workspace), Some(sid), "lease.orphaned", json!({ "root": l.root, "path": l.path }))?;
+    Ok(())
+}
+
 fn cleanup_session_leases(env: &Env, sid: &str, leases: &[LeaseRow]) -> R<()> {
     let mut by_ws: BTreeMap<String, Vec<&LeaseRow>> = BTreeMap::new();
     for l in leases {
@@ -432,19 +536,7 @@ fn cleanup_session_leases(env: &Env, sid: &str, leases: &[LeaseRow]) -> R<()> {
             if l.is_prefix || l.repo.is_none() || !dirty.contains(&(l.root.clone(), l.path_key.clone())) {
                 release(env, l, "session_ended", None)?;
             } else if l.state != LeaseState::Orphaned {
-                if let Some(since) = l.stalled_at {
-                    env.event(
-                        Some(&l.workspace),
-                        Some(sid),
-                        "lease.unstalled",
-                        json!({ "root": l.root, "path": l.path, "stalled_ms": (env.now - since).max(0), "reason": "orphaned" }),
-                    )?;
-                }
-                env.c.execute(
-                    "UPDATE lease SET state='orphaned', stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=0",
-                    params![l.workspace, l.root, l.path_key],
-                )?;
-                env.event(Some(&l.workspace), Some(sid), "lease.orphaned", json!({ "root": l.root, "path": l.path }))?;
+                orphan_lease(env, sid, l)?;
             }
         }
     }
@@ -457,12 +549,54 @@ pub fn end_session(env: &Env, sid: &str, reason: &str) -> R<()> {
     crate::reconcile::drop_session(env, sid);
     let leases = store::leases_session(env.c, sid)?;
     cleanup_session_leases(env, sid, &leases)?;
-    env.c.execute("UPDATE session SET state='ended', ended_at=?2 WHERE id=?1", params![sid, env.now])?;
+    env.c.execute(
+        "UPDATE session SET state=?2, ended_at=?3 WHERE id=?1",
+        params![sid, SessionState::Ended.as_str(), env.now],
+    )?;
     env.c.execute("DELETE FROM interest WHERE session=?1", [sid])?;
     env.c.execute("DELETE FROM session_ws WHERE session=?1", [sid])?;
     env.c.execute("DELETE FROM read_hint WHERE session=?1 OR holder=?1", [sid])?;
     env.c.execute("DELETE FROM wait_notified WHERE waiter=?1 OR holder=?1", [sid])?;
     env.event(None, Some(sid), "session.ended", json!({ "reason": reason }))?;
+    Ok(())
+}
+
+/// Session end for `/clear` handoff (harness.md section 2): dirty files become
+/// `orphaned` immediately so they read right if no replacement arrives, while
+/// clean file and directory leases remain `active` during [`CLEAR_HANDOFF_MS`]
+/// pending same-process `take_over`.
+pub fn end_session_for_clear(env: &Env, sid: &str) -> R<()> {
+    env.c.execute("DELETE FROM open_call WHERE session=?1", [sid])?;
+    crate::reconcile::drop_session(env, sid);
+    env.c.execute("DELETE FROM interest WHERE session=?1", [sid])?;
+    let leases = store::leases_session(env.c, sid)?;
+    let mut by_ws: BTreeMap<String, Vec<&LeaseRow>> = BTreeMap::new();
+    for l in &leases {
+        by_ws.entry(l.workspace.clone()).or_default().push(l);
+    }
+    for (wid, ls) in by_ws {
+        let Some(ws) = env.world.ws(&wid) else {
+            for l in ls {
+                clear_stalled_mark(env, l, "clean")?;
+            }
+            continue;
+        };
+        let dirty = dirty_of(env, ws, &ls);
+        for l in ls {
+            if !l.is_prefix && dirty.contains(&(l.root.clone(), l.path_key.clone())) {
+                if l.state != LeaseState::Orphaned {
+                    orphan_lease(env, sid, l)?;
+                }
+            } else {
+                clear_stalled_mark(env, l, "clean")?;
+            }
+        }
+    }
+    env.c.execute(
+        "UPDATE session SET state=?2, ended_at=?3 WHERE id=?1",
+        params![sid, SessionState::Ended.as_str(), env.now],
+    )?;
+    env.event(None, Some(sid), "session.ended", json!({ "reason": "clear" }))?;
     Ok(())
 }
 
@@ -486,35 +620,20 @@ pub fn expire_ended_session_active_leases(env: &Env, sid: &str) -> R<bool> {
     Ok(had_active)
 }
 
-/// Synchronizes `stalled_at` and emits `lease.stalled` / `lease.unstalled`
-/// transitions for leases in `ws` (daemon-and-cli.md section 5, "统计").
-/// Only queries git when a candidate lease is past the stalled threshold or
-/// already marked stalled.
+/// Synchronizes the `stalled_at` event-deduplication watermark and emits
+/// `lease.stalled` / `lease.unstalled` transitions for leases in `ws`
+/// (daemon-and-cli.md section 5, "统计").
+/// Only queries git when a candidate lease could be stalled or still carries a
+/// `stalled_at` watermark.
 pub fn sync_stalled(env: &Env, ws: &Ws) -> R<()> {
     let leases = store::leases_ws(env.c, &ws.row.id)?;
     if leases.is_empty() {
         return Ok(());
     }
     let ctx = Ctx::load(env.c)?;
-    let threshold_ms = tcas_sys::clock::secs_to_ms(ws.cfg.lease.stalled_after_secs);
-    let window = tcas_sys::clock::secs_to_ms(ws.cfg.bash.background_window_secs);
     let mut candidates: Vec<&LeaseRow> = Vec::new();
     for l in &leases {
-        if l.is_prefix || l.repo.is_none() {
-            continue;
-        }
-        let s = ctx.sessions.get(&l.session);
-        let holder_state = s.map(|s| s.state.as_str()).unwrap_or("ended");
-        let idle_ms = s.map(|s| env.now - s.last_seen_at).unwrap_or(0);
-        let has_call = ctx.calls.get(&l.session).is_some_and(|cs| {
-            cs.iter().any(|c| c.kind == "edit" || !c.background || env.now - c.opened_at < window)
-        });
-        let eligible = l.state == LeaseState::Active
-            && holder_state != "ended"
-            && idle_ms > threshold_ms
-            && !has_call
-            && !env.waiting.contains_key(&l.session);
-        if eligible || l.stalled_at.is_some() {
+        if may_be_stalled_if_dirty(env, ws, &ctx, l) || l.stalled_at.is_some() {
             candidates.push(l);
         }
     }
@@ -523,49 +642,8 @@ pub fn sync_stalled(env: &Env, ws: &Ws) -> R<()> {
     }
     let dirty = dirty_of(env, ws, &candidates);
     for l in candidates {
-        let s = ctx.sessions.get(&l.session);
-        let holder_state = s.map(|s| s.state.as_str()).unwrap_or("ended");
-        let idle_ms = s.map(|s| env.now - s.last_seen_at).unwrap_or(0);
-        let has_call = ctx.calls.get(&l.session).is_some_and(|cs| {
-            cs.iter().any(|c| c.kind == "edit" || !c.background || env.now - c.opened_at < window)
-        });
-        let is_dirty = dirty.contains(&(l.root.clone(), l.path_key.clone()));
-        let stalled_now = is_dirty
-            && l.state == LeaseState::Active
-            && holder_state != "ended"
-            && idle_ms > threshold_ms
-            && !has_call
-            && !env.waiting.contains_key(&l.session);
-        match (l.stalled_at, stalled_now) {
-            (None, true) => {
-                let last_seen = s.map(|s| s.last_seen_at).unwrap_or_else(|| env.now.saturating_sub(threshold_ms));
-                let since = last_seen.saturating_add(threshold_ms).min(env.now);
-                env.c.execute(
-                    "UPDATE lease SET stalled_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=0",
-                    params![l.workspace, l.root, l.path_key, since],
-                )?;
-                env.event(
-                    Some(&l.workspace),
-                    Some(&l.session),
-                    "lease.stalled",
-                    json!({ "root": l.root, "path": l.path, "since": since }),
-                )?;
-            }
-            (Some(since), false) => {
-                env.c.execute(
-                    "UPDATE lease SET stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=0",
-                    params![l.workspace, l.root, l.path_key],
-                )?;
-                let reason = if !is_dirty { "clean" } else { "active" };
-                env.event(
-                    Some(&l.workspace),
-                    Some(&l.session),
-                    "lease.unstalled",
-                    json!({ "root": l.root, "path": l.path, "stalled_ms": (env.now - since).max(0), "reason": reason }),
-                )?;
-            }
-            _ => {}
-        }
+        let is_dirty = !l.is_prefix && dirty.contains(&(l.root.clone(), l.path_key.clone()));
+        sync_lease_stalled_mark(env, ws, &ctx, l, is_dirty)?;
     }
     Ok(())
 }
@@ -588,11 +666,12 @@ pub fn mark_edited(env: &Env, sid: &str, paths: &[String], via: &str) -> R<()> {
         let Some(l) = mine.iter().find(|l| !l.is_prefix && l.workspace == m.ws && l.root == m.root && l.path_key == m.key) else {
             continue;
         };
+        clear_stalled_mark(env, l, "active")?;
         if l.edited_at.is_some() {
             continue;
         }
         env.c.execute(
-            "UPDATE lease SET edited_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=0",
+            "UPDATE lease SET edited_at=?4, stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=0",
             params![l.workspace, l.root, l.path_key, env.now],
         )?;
         if !l.source.is_implicit() {
@@ -776,26 +855,15 @@ pub fn acquire(env: &Env, req: &AcqReq) -> R<Acq> {
         acq.result.outcome = Outcome::Denied;
         acq.next_change = d.next_change;
         let mut seen = HashSet::new();
+        let mut stalled_synced = HashSet::new();
         for b in &d.blockers {
             let l = &leases[b.lease];
             let want = ws.path_ref(&managed[b.want].1.root, &managed[b.want].1.rel, managed[b.want].0.is_dir);
             if seen.insert((b.want, b.lease)) {
                 let dirty_v = if l.is_prefix || l.repo.is_none() { None } else { Some(is_dirty(b.lease)) };
                 let mut view = lease_view(env, ws, l, &ctx, dirty_v);
-                if view.stalled && l.stalled_at.is_none() {
-                    let threshold_ms = tcas_sys::clock::secs_to_ms(ws.cfg.lease.stalled_after_secs);
-                    let last_seen = ctx.sessions.get(&l.session).map(|s| s.last_seen_at).unwrap_or_else(|| env.now.saturating_sub(threshold_ms));
-                    let since = last_seen.saturating_add(threshold_ms).min(env.now);
-                    env.c.execute(
-                        "UPDATE lease SET stalled_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
-                        params![l.workspace, l.root, l.path_key, since, l.is_prefix as i64],
-                    )?;
-                    env.event(
-                        Some(&l.workspace),
-                        Some(&l.session),
-                        "lease.stalled",
-                        json!({ "root": l.root, "path": l.path, "since": since }),
-                    )?;
+                if stalled_synced.insert(b.lease) {
+                    sync_lease_stalled_mark(env, ws, &ctx, l, dirty_v == Some(true))?;
                 }
                 view.holder_title = None;
                 acq.result.blockers.push(BlockerView {
@@ -855,7 +923,7 @@ pub fn acquire(env: &Env, req: &AcqReq) -> R<Acq> {
         // The holder is told when it may still count on the lease: one it
         // requested or waited for (harness.md section 6). An implicit lease
         // follows the file and is taken again by the next edit.
-        let alive = ctx.sessions.get(&l.session).is_some_and(|s| s.state != "ended");
+        let alive = ctx.sessions.get(&l.session).is_some_and(|s| s.state.is_live());
         if alive && matches!(why, Why::Expired | Why::Committed | Why::GraceOver) {
             yielded_to_notify.entry(l.session.clone()).or_default().push((ws.display(&l.root, &l.path, l.is_prefix), reason));
         }
@@ -934,9 +1002,11 @@ pub fn acquire(env: &Env, req: &AcqReq) -> R<Acq> {
                 // Asking for it again starts it over: an earlier commit no longer
                 // lets it go once the turn ends (leases.md section 6).
                 let reacquired = exact && matches!(req.source, Source::Cli | Source::Grant);
+                clear_stalled_mark(env, l, "active")?;
                 env.c.execute(
                     "UPDATE lease SET touched_at=?4, source=?5, brief=?6, edited_at=?7, \
-                     committed_at=CASE WHEN ?8 THEN NULL ELSE committed_at END \
+                     committed_at=CASE WHEN ?8 THEN NULL ELSE committed_at END, \
+                     stalled_at=NULL \
                      WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?9",
                     params![
                         l.workspace,
@@ -959,8 +1029,9 @@ pub fn acquire(env: &Env, req: &AcqReq) -> R<Acq> {
                         && !(o.path_key == l.path_key && o.is_prefix == l.is_prefix)
                         && relpath::contains(&o.path_key, &m.key)
                 }) {
+                    clear_stalled_mark(env, o, "active")?;
                     env.c.execute(
-                        "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=1",
+                        "UPDATE lease SET touched_at=?4, stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=1",
                         params![o.workspace, o.root, o.path_key, env.now],
                     )?;
                 }

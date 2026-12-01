@@ -3,8 +3,11 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use tcas_core::lease::LeaseState;
+use rusqlite::params;
+use tcas_core::lease::{LeaseState, SessionState};
 use tcas_core::proto::Request;
+
+pub use tcas_core::lease::CLEAR_HANDOFF_MS;
 
 use crate::daemon::{Daemon, log};
 use crate::engine;
@@ -12,9 +15,6 @@ use crate::handlers;
 use crate::store;
 
 const ENDED_RETENTION_MS: i64 = 7 * 24 * 3600 * 1000;
-/// Grace window for `/clear` replacement `session_start` to take over leases
-/// left active by `session_end(reason = "clear")`.
-pub const CLEAR_HANDOFF_MS: i64 = 60_000;
 
 /// Ends sessions whose process is gone, and reclaims active leases left behind
 /// by `/clear`-ended sessions that never received a replacement start.
@@ -37,13 +37,13 @@ pub fn check_with_handoff_ms(d: &'static Daemon, clear_handoff_ms: i64) {
         let mut dead = Vec::new();
         let mut expired_clear = Vec::new();
         for s in all {
-            if s.state != "ended" {
+            if s.state.is_live() {
                 if let (Some(pid), Some(st)) = (s.pid, s.pid_started_at)
                     && !tcas_sys::proc::alive(pid, st)
                 {
                     dead.push(s.id);
                 }
-            } else if s.ended_at.is_some_and(|t| scan_now.saturating_sub(t) >= clear_handoff_ms)
+            } else if s.state.clear_handoff_expired(s.ended_at, scan_now, clear_handoff_ms)
                 && active_holders.contains(&s.id)
             {
                 expired_clear.push(s.id);
@@ -64,7 +64,7 @@ pub fn check_with_handoff_ms(d: &'static Daemon, clear_handoff_ms: i64) {
             // Re-verify inside the transaction to prevent TOCTOU killing a session
             // that resumed under a new PID or already ended since the snapshot.
             let Some(s) = store::session(env.c, &sid)? else { return Ok(false) };
-            if s.state == "ended" {
+            if s.state.is_ended() {
                 return Ok(false);
             }
             let still_dead = match (s.pid, s.pid_started_at) {
@@ -97,7 +97,7 @@ pub fn check_with_handoff_ms(d: &'static Daemon, clear_handoff_ms: i64) {
         };
         let r = handlers::with_tx_inner_freed(d, &req, HashMap::new(), |env| {
             let Some(s) = store::session(env.c, &sid)? else { return Ok(false) };
-            if s.state != "ended" || !s.ended_at.is_some_and(|t| env.now.saturating_sub(t) >= clear_handoff_ms) {
+            if !s.state.clear_handoff_expired(s.ended_at, env.now, clear_handoff_ms) {
                 return Ok(false);
             }
             engine::expire_ended_session_active_leases(env, &sid)
@@ -125,25 +125,26 @@ pub fn check_with_handoff_ms(d: &'static Daemon, clear_handoff_ms: i64) {
     let retention = tcas_sys::clock::days_to_ms(d.global().cfg.daemon.event_retention_days);
     let conn = d.db();
     let handoff_cutoff = now.saturating_sub(clear_handoff_ms);
+    let ended = SessionState::Ended.as_str();
     let _ = conn.execute(
-        "DELETE FROM session_ws WHERE session IN (SELECT id FROM session WHERE state='ended' AND ended_at <= ?1)",
-        [handoff_cutoff],
+        "DELETE FROM session_ws WHERE session IN (SELECT id FROM session WHERE state=?1 AND (ended_at IS NULL OR ended_at <= ?2))",
+        params![ended, handoff_cutoff],
     );
     let _ = conn.execute(
-        "DELETE FROM read_hint WHERE session IN (SELECT id FROM session WHERE state='ended' AND ended_at <= ?1) \
-         OR holder IN (SELECT id FROM session WHERE state='ended' AND ended_at <= ?1 \
+        "DELETE FROM read_hint WHERE session IN (SELECT id FROM session WHERE state=?1 AND (ended_at IS NULL OR ended_at <= ?2)) \
+         OR holder IN (SELECT id FROM session WHERE state=?1 AND (ended_at IS NULL OR ended_at <= ?2) \
                         AND id NOT IN (SELECT session FROM lease))",
-        [handoff_cutoff],
+        params![ended, handoff_cutoff],
     );
     let _ = conn.execute(
-        "DELETE FROM wait_notified WHERE waiter IN (SELECT id FROM session WHERE state='ended' AND ended_at <= ?1) \
-         OR holder IN (SELECT id FROM session WHERE state='ended' AND ended_at <= ?1 \
+        "DELETE FROM wait_notified WHERE waiter IN (SELECT id FROM session WHERE state=?1 AND (ended_at IS NULL OR ended_at <= ?2)) \
+         OR holder IN (SELECT id FROM session WHERE state=?1 AND (ended_at IS NULL OR ended_at <= ?2) \
                         AND id NOT IN (SELECT session FROM lease))",
-        [handoff_cutoff],
+        params![ended, handoff_cutoff],
     );
     let old: Vec<String> = conn
-        .prepare("SELECT id FROM session WHERE state='ended' AND ended_at < ?1 AND id NOT IN (SELECT session FROM lease)")
-        .and_then(|mut st| st.query_map([now.saturating_sub(ENDED_RETENTION_MS)], |r| r.get(0))?.collect())
+        .prepare("SELECT id FROM session WHERE state=?1 AND ended_at < ?2 AND id NOT IN (SELECT session FROM lease)")
+        .and_then(|mut st| st.query_map(params![ended, now.saturating_sub(ENDED_RETENTION_MS)], |r| r.get(0))?.collect())
         .unwrap_or_default();
     for id in &old {
         if conn.execute("DELETE FROM session WHERE id=?1", [id]).is_ok() {

@@ -49,12 +49,15 @@ fn canonical(p: &str) -> String {
     std::fs::canonicalize(p).map(|p| fsys::to_str(&p)).unwrap_or_else(|_| p.to_string())
 }
 
-/// The holder is gone: its lease is orphaned or its session has ended.
+/// The holder is gone: its lease is orphaned, or its session has ended
+/// (and is past any `/clear` handoff grace window).
 fn left_behind(env: &Env, l: &LeaseRow) -> R<bool> {
     if l.state == LeaseState::Orphaned {
         return Ok(true);
     }
-    Ok(store::session(env.c, &l.session)?.is_none_or(|s| s.state == "ended"))
+    Ok(store::session(env.c, &l.session)?.is_none_or(|s| {
+        s.state.clear_handoff_expired(s.ended_at, env.now, lease::CLEAR_HANDOFF_MS)
+    }))
 }
 
 /// How a holder is quoted: its session title for the user, its brief for
@@ -215,8 +218,9 @@ fn pre_commit(env: &Env, co: &Co, by: Option<&str>, a: &GitHookArgs) -> R<Value>
                         lease::covers(&l.path_key, l.is_prefix, &k, false)
                     })
                 {
+                    engine::clear_stalled_mark(env, l, "active")?;
                     env.c.execute(
-                        "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
+                        "UPDATE lease SET touched_at=?4, stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
                         params![l.workspace, l.root, l.path_key, env.now, l.is_prefix as i64],
                     )?;
                 }
@@ -284,6 +288,7 @@ pub fn process_commit(env: &Env, ws: &Ws, root: &str, dir: &str, hash: &str, pat
         .collect();
     let all_keys: Vec<String> = paths.iter().map(|p| relpath::key(&relpath::join(dir, p), ci)).collect();
 
+    let ctx = engine::Ctx::load(env.c)?;
     let mut released: Vec<PathRef> = Vec::new();
     for l in store::leases_ws(env.c, &ws.row.id)? {
         if l.root != root {
@@ -307,11 +312,13 @@ pub fn process_commit(env: &Env, ws: &Ws, root: &str, dir: &str, hash: &str, pat
             } else {
                 committed(env, &l)?;
             }
-        } else if is_clean && (left_behind(env, &l)? || l.stalled_at.is_some()) {
-            // Left behind or stalled, and now committed by someone else
-            // (harness.md section 5.6, post-commit).
+        } else if is_clean && (left_behind(env, &l)? || engine::may_be_stalled_if_dirty(env, ws, &ctx, &l)) {
+            // Left behind or stalled (derived via the single-source predicate),
+            // and now committed by someone else (harness.md section 5.6, post-commit).
             engine::release_with_commit(env, &l, "orphan_clean", by, Some(hash))?;
             released.push(ws.path_ref(&l.root, &l.path, false));
+        } else if is_clean && l.stalled_at.is_some() {
+            engine::clear_stalled_mark(env, &l, "clean")?;
         }
     }
     // Rows are stored by path as written (reconcile.rs), not by key.
@@ -337,8 +344,9 @@ pub fn process_commit(env: &Env, ws: &Ws, root: &str, dir: &str, hash: &str, pat
 }
 
 fn committed(env: &Env, l: &LeaseRow) -> R<()> {
+    engine::clear_stalled_mark(env, l, "committed")?;
     env.c.execute(
-        "UPDATE lease SET committed_at=?4, touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
+        "UPDATE lease SET committed_at=?4, touched_at=?4, stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
         params![l.workspace, l.root, l.path_key, env.now, l.is_prefix as i64],
     )?;
     Ok(())
@@ -463,8 +471,9 @@ pub fn prepare(env: &mut Env, req: &Request) -> R<Value> {
                     lease::covers(&l.path_key, l.is_prefix, &k, false)
                 })
             {
+                engine::clear_stalled_mark(env, l, "active")?;
                 env.c.execute(
-                    "UPDATE lease SET touched_at=?4 WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
+                    "UPDATE lease SET touched_at=?4, stalled_at=NULL WHERE workspace=?1 AND root=?2 AND path_key=?3 AND is_prefix=?5",
                     params![l.workspace, l.root, l.path_key, env.now, l.is_prefix as i64],
                 )?;
             }

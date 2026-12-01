@@ -130,9 +130,9 @@ pub fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lease::{LeaseState, Source};
+    use crate::lease::{CLEAR_HANDOFF_MS, LeaseState, SessionState, Source};
 
-    const LIM: Limits = Limits { explicit_idle_ms: 1000, waited_grace_ms: 500 };
+    const LIM: Limits = Limits { explicit_idle_ms: 1000, waited_grace_ms: 500, clear_handoff_ms: CLEAR_HANDOFF_MS };
 
     fn held(session: &str, key: &str, dir: bool, source: Source) -> Held {
         Held {
@@ -156,7 +156,7 @@ mod tests {
         Want { root: "r".into(), key: key.into(), is_dir: dir }
     }
 
-    const LIVE: HolderFacts = HolderFacts { ended: false, turn_ended: false, busy: false };
+    const LIVE: HolderFacts = HolderFacts { state: SessionState::Active, ended_at: None, busy: false };
 
     #[test]
     fn dirty_implicit_blocks() {
