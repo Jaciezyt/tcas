@@ -596,13 +596,13 @@ Claude Code 2.1.327，macOS，无界面模式（`claude -p`），plugin 用 `--p
 - `NotebookEdit` 的路径字段是 `notebook_path`。
 - hook 批准的命令仍受用户配置的拒绝规则约束（拒绝规则优先）。
 - `tcas git-hook` 的开销：`reference-transaction` 的快速路径约 3 毫秒，`pre-commit` 约 11 毫秒（debug 构建）。
+- Codex 下 `codex exec` 与交互模式中，Bash 命令与 `git` 钩子的祖先进程链均包含会话级 `codex` 进程（2026-12-01 实测，见第 11 节）。
 
 仍然没测的：
 
 | 项目 | 如果结果不如预期 |
 |---|---|
 | harness 被强杀时不触发 `SessionEnd` | 靠 tcasd 的进程检查，已在设计里 |
-| Codex 下，Bash 命令的祖先进程里是否同样有 harness 进程 | 没有的话只靠环境变量认会话 |
 | brief 相关的行为在别的模型、多次运行下是否稳定（每种情况只用 haiku 跑了一次） | 统计里看被拒之后去等、换做法、告诉用户各占多少；调整拒绝理由的措辞 |
 | 后台等待结束后，命令的输出会话读不到（实测两次，会话都说读不到输出文件） | 已经靠 hook 注入结果；实现后确认注入的内容在这种情况下到达 |
 | 别的 git 版本是否支持配置式钩子（只在 2.54.0 上测过） | 安装时实际试一次；不支持就不装，或改为往 `.git/hooks/` 里放转发脚本 |
@@ -650,23 +650,54 @@ Claude Code 2.1.327，macOS，无界面模式（`claude -p`），plugin 用 `--p
 
 ## 11. Codex
 
-Codex 的部分都没有运行验证过。已知的（本机 codex-cli 0.166.0）：
+已完成实测验证并确定接入规范（本机 `codex-cli 0.166.0`，macOS，完整探针脚本见 `tests/probe/codex_run.py`，实测记录见 `tests/probe/RESULTS.md`）：
 
-- 功能开关里 `hooks` 和 `plugins` 是稳定并开启的；`plugin_hooks` 这个开关显示为已移除，plugin 能不能带 hook 没有确认。
-- 程序里有 `PreToolUse`、`PostToolUse`、`SessionStart`、`UserPromptSubmit`、`PermissionRequest` 这些 hook 事件，有 `hooks/hooks.json` 和 `.codex-plugin` 的字样，有环境变量名 `CODEX_THREAD_ID`、`CODEX_SESSION_ID`。
-- atc 设计文档第 10.1 节：编辑走 `apply_patch`，hook 收到补丁全文，路径要自己解析；项目级 hook 要先建立信任。
+- **版本、特性与执行模式**：`codex features list` 中 `hooks`、`plugins`、`multi_agent`、`unified_exec`、`daemon_auto_start` 均为 `stable true`；虽然 `plugin_hooks` 显示为 `removed false`，实测插件自带的 `hooks/hooks.json` 已由 Codex 直接加载生效。`codex-cli 0.166.0` 已移除旧版 `--full-auto` 参数（传入会以退出码 2 报错），改为 `-s workspace-write`（`codex exec` 默认无交互审批）、`--approve-for-me` 与 `--dangerously-bypass-approvals-and-sandbox`；实测这三种模式下 `PreToolUse` 均照常触发且能拦截 `apply_patch` 与 `Bash`。
+- **Plugin 结构与安装挂载**：
+  - 原生 plugin 放在 `plugins/codex/`，通过本地 marketplace 安装：`<marketplace>/.agents/plugins/marketplace.json` 指向 `./plugins/tcas`，插件目录包含 `.codex-plugin/plugin.json`（声明 `"skills": "./skills/"` 与 `"hooks": "./hooks/hooks.json"`）、`hooks/hooks.json`、`bin/tcas` 转发脚本与 `skills/tcas/SKILL.md`。
+  - `tcas plugin install codex` 把本地 marketplace 写到 `~/.tcas/plugins/codex-marketplace/`，调用 `codex plugin marketplace add <dir> --json` 与 `codex plugin add tcas@tcas --json`（卸载用 `codex plugin remove tcas@tcas --json`）。Codex 会将插件复制到 `$CODEX_HOME/plugins/cache/<mkt>/<name>/<version>/`（保留 `bin/` 的可执行权限位），并在 `$CODEX_HOME/config.toml` 中写入 `[marketplaces.<mkt>]` 与 `[plugins."<name>@<mkt>"] enabled = true`。
+  - **强制 Hook 信任机制**：Codex 0.166.0 中，所有非托管 hook（包括插件 `hooks/hooks.json`、用户级 `$CODEX_HOME/hooks.json`、`$CODEX_HOME/config.toml` `[hooks]` 以及项目级 `.codex/hooks.json`）默认状态均为 `trustStatus = "untrusted"`，在没有 `--dangerously-bypass-hook-trust` 时**不会执行**。`tcas plugin install codex` 在安装插件后，需通过本地 JSON-RPC 调用 `codex app-server` 的 `hooks/list` 读取 TCAS 插件条目的精确 `key`（格式为 `tcas@tcas:hooks/hooks.json:<event_snake>:<matcher_idx>:<hook_idx>`，不含本地绝对路径，不受符号链接影响）与两段式 `currentHash`（`<trusted_hash>/<trusted_content_hash>`），并在 `$CODEX_HOME/config.toml` 中写入对应的 `[hooks.state."<key>"]`（`enabled = true`、`trusted_hash`、`trusted_content_hash`）；实测写入后无需 `--dangerously-bypass-hook-trust` 即可在 `codex exec` 与交互模式下直接触发。
+  - 若需不走插件而直接挂载用户配置，也可写入 `$CODEX_HOME/hooks.json` 或 `$CODEX_HOME/config.toml` `[hooks]`（二者同时存在时 Codex 会发出警告，且同样需要写入单段 `trusted_hash`）；首选方案仍为原生 plugin，可一并承载 `hooks/hooks.json`、`bin/tcas` 与 `skills/tcas/SKILL.md`。
+  - **`SKILL.md` 发现路径与 `PATH`**：Codex 同时扫描仓库级 `<repo>/.agents/skills/<name>/SKILL.md`、用户级 `$CODEX_HOME/skills/<name>/SKILL.md` 与插件 `skills/<name>/SKILL.md`（插件技能名带 `<plugin>:` 前缀，如 `tcas:tcas`）。与 AGY 相同，插件的 `bin/` **不会**进入 Shell 工具的 `PATH`，`tcas` 需位于用户 `PATH`（如 `~/.tcas/bin`），由 `tcas doctor` 检查。
+- **Hook 运行环境**：插件 `hooks/hooks.json` 中同时支持 `${PLUGIN_ROOT}` 与 `${CLAUDE_PLUGIN_ROOT}` 展开，hook 子进程环境里带 `PLUGIN_ROOT`、`PLUGIN_DATA`、`CLAUDE_PLUGIN_ROOT`、`CLAUDE_PLUGIN_DATA` 与 `CODEX_HOME`。hook 命令写 `"exec \"${PLUGIN_ROOT}/bin/tcas\" hook codex"`，省去中间 shell 使 `getppid()` 直接指向会话级 `codex` 进程；hook 进程的 `pwd` 为规范化后的工作目录（`realpath(cwd)`），仍以输入 JSON 的 `cwd` 为准。
+- **事件与 JSON 输入协议**（标准输入进、标准输出出，字段为 snake_case，与 Claude Code 基本对齐并增加 Codex 扩展字段 `turn_id`）：
+  - 公共字段：`session_id`、`transcript_path`（可为 `null`）、`cwd`（已解析符号链接）、`hook_event_name`；除 `SessionEnd` 外均带 `model`、`permission_mode`（`default` / `acceptEdits` / `plan` / `dontAsk` / `bypassPermissions`）；除 `SessionStart` 与 `SessionEnd` 外均带 `turn_id`。
+  - `SessionStart`：带 `source`（`startup` / `resume` / `clear` / `compact` / `fork`）；通过 `hookSpecificOutput` 的 `additionalContext` 注入 workspace 说明与状态。
+  - `UserPromptSubmit`：带 `prompt`；记下标题并用 `additionalContext` 投递待发通知（让出的通知排在最前）。
+  - `PreToolUse`：带 `tool_name`、`tool_input`、`tool_use_id`（子 agent 调用额外带 `agent_id`、`agent_type`）。
+    - **文件修改工具 `apply_patch`**：实测 `apply_patch` 会触发 `PreToolUse` 与 `PostToolUse`，`tool_name` 固定为 `"apply_patch"`，`tool_input` 为对象 `{"command": "*** Begin Patch\n...\n*** End Patch"}`（不是顶层字符串，键名是 `command`）。补丁正文支持四类路径头：`*** Update File: <path>`、`*** Add File: <path>`、`*** Move to: <new_path>`（紧跟在 `Update File` 下，源路径与目标路径必须一并申请租约）、`*** Delete File: <path>`。路径可能是相对 `cwd` 的路径，也可能是 `--add-dir` 传入的未规范化绝对路径（如 `/var/folders/...`），必须相对 `input.cwd` 解析后经 `fsys::normalize` 规范化，再一次性全有或全无申请租约。
+    - **Shell 命令工具 `Bash`**：Codex 的 `exec_command` / Shell 调用在 hook 中统一映射为 `tool_name == "Bash"`，`tool_input == {"command": "..."}`。走与 Claude Code 相同的命令护栏与对账窗口逻辑。
+  - `PostToolUse`：同 `PreToolUse` 外加 `tool_response`（`Bash` 与 `apply_patch` 均为字符串）。**无 `PostToolUseFailure` 事件**：Shell 命令非零退出（如 `exit 1`）仍触发 `PostToolUse`。实测 `apply_patch` 因上下文不匹配失败时，会先触发 `PreToolUse` 但**不触发** `PostToolUse`，因此必须在 `Stop` / `SubagentStop` 中统一关闭残留的进行中编辑调用。
+  - `PermissionRequest`：带 `tool_name`、`tool_input`（不含 `tool_use_id`；`Bash` 下额外含 `description`）。**关键差异**：在 `-a on-request` 交互审批模式下，`PreToolUse` 返回 `permissionDecision: "allow"` 仅放行 `PreToolUse` 阶段，**不会**跳过人工审批弹窗；要自动批准安全的 `tcas` 子命令（例如在沙箱内需要提权访问 `~/.tcas/tcasd.sock` 时），必须在 `PermissionRequest` 上返回 `{"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}`。
+  - `Stop`：带 `stop_hook_active`、`last_assistant_message`；关闭主 agent 残留的编辑调用与（因命令提前 yield 而未触发 `PostToolUse` 的）Bash 对账窗口，会话变为 `idle`。正常收尾输出空内容或 `{}`，绝不能返回 `decision: "block"`。
+  - `SubagentStart` / `SubagentStop`：带父会话相同的 `session_id` 以及子 agent 专属的 `agent_id`、`agent_type`（`SubagentStop` 另带 `agent_transcript_path`、`stop_hook_active`、`last_assistant_message`）。`SubagentStop` 关闭该子 agent 的残留调用。
+  - `SessionEnd`：实测在 `codex exec` 每轮结束及交互 TUI 退出时均触发，输入带 `reason: "other"`。**注意**：Codex 会将 `SessionEnd`（及 `Interrupt`）的 hook 超时强制上限夹紧到 **3 秒**，配置超时应直接设为 `3`，内部 deadline 设为 `2` 秒。
+- **Hook 输出协议与失败即拒绝（关键风险点）**：
+  - 放行：输出 0 字节空标准输出或 `{}` 并以退出码 0 退出。
+  - 拒绝：`PreToolUse` 输出 `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "..."}}`（首选，拒绝理由原样送达模型且跳过 `PostToolUse`）；顶层 `{"decision": "block", "reason": "..."}` 与退出码 2（stderr 写理由）同样可拦截。
+  - 改写输入：`PreToolUse` 支持通过 `hookSpecificOutput.updatedInput` 改写 `Bash` 的 `tool_input.command`（实测改写后实际执行新命令并在 `PostToolUse` 反映）。
+  - 上下文注入：`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse` 均支持通过 `hookSpecificOutput.additionalContext` 注入，实测四处文本均完整到达模型；`Stop` 协议不含 `hookSpecificOutput`，通知留待下一次 `UserPromptSubmit` / `PostToolUse` 注入。
+  - **Fail-open 行为（与 Claude Code / AGY 截然不同）**：实测 Codex 0.166.0 忽略 `hooks.json` 中的 `"onFailure": "block"` 字段，且当 `PreToolUse` hook 发生**退出码 1、输出非法 JSON、超时或 hook 程序缺失**时，Codex 对 `apply_patch` 与 `Bash` 均默认**放行（fail-open）**，仅对显式 JSON `deny`/`block` 或退出码 2 拦截。因此 `plugins/codex/bin/tcas`（找不到 `tcas` 且存在受管 workspace 时）与 `tcas hook codex` 必须自行兜底 fail-closed：内部超时严格短于 `hooks.json` 超时（至少留 1 秒余量），并在输入解析失败、缺少 `session_id`、补丁路径解析失败、tcasd 不可用或超时等全部错误分支上主动输出 `PreToolUse` `deny` JSON（退出码 0）或退出码 2。
+- **会话身份、进程树、续接与子 agent**：
+  - 主会话的 Shell 子进程及 `git` 钩子（如 `pre-commit`）均继承环境变量 `CODEX_SESSION_ID` 与 `CODEX_THREAD_ID`，二者在主会话下都等于 hook 输入的 `session_id`。
+  - **子 agent 环境变量差异（关键）**：实测 `multi_agent` 派生子 agent 时，其 `SubagentStart` / `PreToolUse` / `PostToolUse` / `SubagentStop` 均携带父会话的 `session_id` 外加 `agent_id`、`agent_type`；但在子 agent 的 Shell 环境中，**`CODEX_SESSION_ID` 等于父会话 `session_id`，而 `CODEX_THREAD_ID` 等于子 agent 自己的 `agent_id`**。因此 `tcas` 客户端（`session_from_env()`）必须优先读取 **`CODEX_SESSION_ID`**（按 `TCAS_SESSION` -> `CLAUDE_CODE_SESSION_ID` -> `ANTIGRAVITY_CONVERSATION_ID` -> `CODEX_SESSION_ID` -> `CODEX_THREAD_ID`），会话 ID 记作 `codex:<session_id>`，避免子 agent 运行 `tcas commit` 或 `tcas lease` 时身份分裂。
+  - 进程祖先链：在 `codex exec` 与交互 TUI 模式下，hook 使用 `exec` 启动时 `getppid()` 均为该会话的 `codex` 进程；该 PID 出现在直接 Shell、`env -u CODEX_SESSION_ID -u CODEX_THREAD_ID`、`bash -c` 及 `git` 钩子的祖先链中，且会话退出后立即终止，进程存活检查与祖先回溯均成立。
+  - 续接：`codex exec resume <id>` 与交互式 `codex resume <id>` 均保持原 `session_id`，启动新 `codex` 进程并触发 `SessionStart`（`source: "resume"`），与 Claude Code 一致。
+- **后台命令与唤醒能力（不提供后台 `tcas lease wait`）**：
+  - Codex 采用 `unified_exec`（`exec_command` 配合 `yield_time_ms` 与 `write_stdin`）。实测无论在 `codex exec` 还是交互 TUI 模式下，当命令超过 `yield_time_ms` 提前返回且模型结束本轮（触发 `Stop`）后：**不会**触发 `PostToolUse`；`codex exec` 退出时会终止未结束的子进程；交互 TUI 下即使子进程在 `Stop` 之后正常跑完退出，也**不会**触发 `PostToolUse` 或自动唤醒模型进入新一轮。
+  - 因此按第 6 节策略：**Codex 不具备后台任务完成自动唤醒模型的能力，不向模型提供后台 `tcas lease wait` 命令**（拒绝理由中只说明持有者、brief 以及路径释放后会收到通知或告知用户，且不做 `tcas lease wait` 前台改写）；同时 `Stop` 必须关闭并立即对账所有因 `exec_command` yield 而未触发 `PostToolUse` 的打开窗口。
+- **豁免目录**：内置豁免列表包含 `~/.codex`（全局配置、认证、缓存插件、SQLite 状态库与 rollout 会话日志）。
 
-适配要做的事：
+实测与实现对照：
 
-| 项目 | 做法 |
+| 项目 | 实测结论与做法 |
 |---|---|
-| 接入 | 同样做成 plugin；plugin 不能带 hook 的话，由 `tcas plugin install codex` 写进 Codex 的配置 |
-| 编辑拦截 | `PreToolUse` 上解析 `apply_patch` 的补丁，取出全部路径，一次申请（全有或全无正好对应一个补丁） |
-| Bash | 命令护栏和对账与 Claude Code 相同。git 钩子和 harness 无关，不需要适配 |
-| 会话身份 | hook 输入里的会话 ID；命令行从 `CODEX_THREAD_ID` 取 |
-| 会话结束 | 没有对应事件的话，只靠进程检查 |
-
-开工前先用同一套探针确认：hook 输入的字段、拒绝的输出格式、hook 出错时的行为、环境变量是否进入 shell 命令、有没有会话结束事件、子 agent 的调用是否带得出身份、有没有后台运行命令的方式以及命令结束时会话是否被唤醒（没有的话不提供等待，见第 6 节）。
+| 接入与信任 | `plugins/codex/`（`.codex-plugin/plugin.json`、`hooks/hooks.json`、`bin/tcas`、`skills/tcas/SKILL.md`）；`tcas plugin install codex` 生成本地 marketplace 并调用 `codex plugin marketplace add` / `codex plugin add`，随后通过 `codex app-server` `hooks/list` 将每个插件 hook 的 `trusted_hash` 与 `trusted_content_hash` 持久化到 `$CODEX_HOME/config.toml` 的 `[hooks.state."<key>"]`；`tcas doctor` 检查 `codex`、插件启用态、hook 信任态与 `tcas` 是否在 `PATH` |
+| 编辑拦截（`apply_patch`） | `PreToolUse` 匹配 `tool_name == "apply_patch"`，解析 `tool_input.command` 中全部 `Update File` / `Add File` / `Move to` / `Delete File` 路径（相对 `cwd` 解析并 `fsys::normalize`），一次全有或全无申请租约；失败补丁不触发 `PostToolUse`，由 `Stop` / `SubagentStop` 清理残留编辑调用 |
+| 命令（`Bash`）与审批 | `PreToolUse` 匹配 `tool_name == "Bash"`，命令护栏与对账同 Claude Code；非零退出走 `PostToolUse`（无 `PostToolUseFailure`）；在 `PermissionRequest` 上对安全的 `tcas` 子命令返回 `decision.behavior = "allow"` 以跳过 `-a on-request` 弹窗；`Stop` 统一关闭因 `unified_exec` yield 残留的 Bash 对账窗口 |
+| 失败即拒绝 | Codex 忽略 `onFailure: "block"` 且对退出码 1 / 超时 / 非法 JSON / 程序缺失均 fail-open；`bin/tcas` 与 `tcas hook codex` 必须严格控制内部 deadline 并在全部错误路径显式输出 `PreToolUse` `deny` JSON（或退出码 2） |
+| 会话身份、续接与子 agent | 身份取 `session_id` / `CODEX_SESSION_ID`（优先于 `CODEX_THREAD_ID`，保证子 agent 归属父会话）及 `codex` 祖先进程回溯；`codex resume` 触发 `SessionStart(source: "resume")`；`SessionEnd` 存在且超时上限 3 秒；`SubagentStart` / `SubagentStop` 与工具事件自带父 `session_id` + `agent_id` |
+| 后台等待与上下文注入 | 无后台命令结束自动唤醒能力，按第 6 节不提供 `tcas lease wait`；`SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` 均通过 `hookSpecificOutput.additionalContext` 注入上下文与通知 |
 
 Codex 的沙箱能把 Bash 的写权限收窄到指定路径（atc 设计文档第 10.4 节实测）。第一版不用它，因为会话是用户自己启动的，可写路径在启动时就定了。
 

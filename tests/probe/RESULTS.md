@@ -259,3 +259,108 @@ Environment: `agy 1.5.16`, `--model gemini-3.8-flash-low`, macOS, `git 2.54.0`. 
 | `tcas hook agy` (`PostInvocation`) | 3.0 | 5.7 |
 | `tcas hook agy` (`PreToolUse` `run_command`) | 11.1 | 38.6 |
 | `tcas hook agy` (`PostToolUse` `run_command`) | 10.7 | 13.1 |
+
+
+## 2026-12-01 — Codex CLI hook contract probes (codex-cli 0.166.0)
+
+Reproduce: `tests/probe/run.sh codex` (or `python3 tests/probe/codex_run.py [--only name,name]`).
+Environment: `codex-cli 0.166.0`, model `gpt-6.1-sol` (`model_reasoning_effort = "low"`), macOS, `git 2.54.0`. Every probe runs in an isolated temporary git repo and temporary `CODEX_HOME` under `/tmp/tcas-probe-codex-*` (reusing only a read-only copy of `auth.json` and model/provider settings from `~/.codex/config.toml`, then removing all temporary directories on exit); real `~/.codex`, `~/.tcas`, `.tcas.toml`, and `.atc.toml` are untouched.
+
+### Headless (`codex exec`) & Interactive (`codex` PTY) probe table
+
+| conclusion | expected | observed | result |
+|---|---|---|---|
+| CLI version & key feature flags (info) | hooks/plugins/multi_agent/unified_exec | `codex-cli 0.166.0`; `hooks: stable true`, `plugins: stable true`, `plugin_hooks: removed false`, `multi_agent: stable true`, `unified_exec: stable true`, `daemon_auto_start: stable true` | INFO |
+| CLI `--full-auto` flag status in 0.166.0 (info) | removed (rc=2) | `rc=2` (`error: unexpected argument '--full-auto' found`); replaced by `-s workspace-write`, `--approve-for-me`, `--dangerously-bypass-approvals-and-sandbox` | INFO |
+| `SKILL.md` discovery (repo `.agents/skills`, `$CODEX_HOME/skills`, plugin `skills/`) | all 3 scopes discovered | `{'tcas-repo': 'repo', 'tcas-user': 'user', 'tcas-probe:tcas-plug': 'user'}` | PASS |
+| Hook layers discovered (plugin + user `hooks.json` + `config.toml` + project) start untrusted | all 4 sources untrusted; dual user-file warning emitted | `sources=[('plugin', 'sessionStart', 'untrusted'), ('plugin', 'userPromptSubmit', 'untrusted'), ('project', 'stop', 'untrusted'), ('user', 'postToolUse', 'untrusted'), ('user', 'preToolUse', 'untrusted')] dual_warn=True` | PASS |
+| Untrusted hooks skipped when bypass flag absent | 0 hooks fired | `0` | PASS |
+| Persisting `[hooks.state.<key>]` hashes trusts user + plugin hooks | all `trustStatus=trusted` | `[('user', 'trusted'), ('user', 'trusted'), ('project', 'trusted'), ('plugin', 'trusted'), ('plugin', 'trusted')]` | PASS |
+| Trusted plugin + user hooks fire WITHOUT `--dangerously-bypass-hook-trust` | `plug-SessionStart`, `plug-UserPromptSubmit`, `user-hj` `PreToolUse`, `user-toml` `PostToolUse` fire | `[('plug-SessionStart', 'SessionStart'), ('plug-UserPromptSubmit', 'UserPromptSubmit'), ('user-hj', 'PreToolUse'), ('user-toml', 'PostToolUse')]` | PASS |
+| Plugin hook env exposes `PLUGIN_ROOT` & `CLAUDE_PLUGIN_ROOT`; `pwd` is repo | both env vars set, `pwd == realpath(repo)` | `(True, True)` | PASS |
+| Core hook events fire in `codex exec` | `['PostToolUse', 'PreToolUse', 'SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit']` | `['PostToolUse', 'PreToolUse', 'SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit']` | PASS |
+| `apply_patch` fires `PreToolUse`/`PostToolUse` with `tool_input.command` patch directives | `tool_name=apply_patch`, Update/Add/Move/Delete in `tool_input.command` | `pre=4 post=2 directives=True files_ok=True` | PASS |
+| `apply_patch` `--add-dir` path format (info) | absolute path in `Update File` header (may be un-canonicalized) | `edited=True header_has_path=True` | INFO |
+| `PreToolUse` `permissionDecision=deny` blocks `apply_patch` & skips `PostToolUse` | `deny-patch.txt` absent, 0 `PostToolUse` | `(True, 0)` | PASS |
+| `PreToolUse` `permissionDecision=deny` blocks `Bash` & skips `PostToolUse` | 0 `PostToolUse` for `DENY_BASH` | `0` | PASS |
+| Failed `apply_patch` (bad hunk): `PreToolUse` fires, `PostToolUse` count (info) | `Pre=1`, `Post=0` (`Stop` must close open edit calls) | `pre=1 post=0` | INFO |
+| `PreToolUse` `updatedInput` rewrites `Bash` command | `PostToolUse` sees `REWRITTEN_CMD_OK` in `tool_input` & `tool_response` | `True` | PASS |
+| Failing `Bash` (exit 1) still fires `PostToolUse` (no `PostToolUseFailure`) | 1 `PostToolUse` with `FAIL_OUT` response | `1` | PASS |
+| Token reaches model: `PROBE-CTX-SessionStart` | quoted in reply | `True` | PASS |
+| Token reaches model: `PROBE-CTX-UserPromptSubmit` | quoted in reply | `True` | PASS |
+| Token reaches model: `PROBE-CTX-PreToolUse` | quoted in reply | `True` | PASS |
+| Token reaches model: `PROBE-CTX-PostToolUse` | quoted in reply | `True` | PASS |
+| Token reaches model: `PROBE_DENY_PATCH_REASON` | quoted in reply | `True` | PASS |
+| Token reaches model: `PROBE_DENY_BASH_REASON` | quoted in reply | `True` | PASS |
+| `SessionEnd` fires in `codex exec` with `reason=other` | `['other']` | `['other']` | PASS |
+| `PreToolUse` `apply_patch` exit 1 (with `onFailure: "block"`) (info) | measure block vs fail-open | `CREATED (fail-open)` | INFO |
+| `PreToolUse` `apply_patch` exit 2 + stderr (info) | measure block vs fail-open | `BLOCKED` | INFO |
+| `PreToolUse` `apply_patch` invalid JSON stdout (info) | measure block vs fail-open | `CREATED (fail-open)` | INFO |
+| `PreToolUse` `apply_patch` 0-byte empty stdout (info) | measure block vs fail-open | `CREATED (pass-through)` | INFO |
+| `PreToolUse` `apply_patch` `{}` empty JSON (info) | measure block vs fail-open | `CREATED (pass-through)` | INFO |
+| `PreToolUse` `apply_patch` timeout (>2s) (info) | measure block vs fail-open | `CREATED (fail-open)` | INFO |
+| `PreToolUse` `apply_patch` top-level `decision=block` (info) | measure block vs fail-open | `BLOCKED` | INFO |
+| `PreToolUse` `Bash` exit 1 (info) | measure block vs fail-open | `CREATED (fail-open)` | INFO |
+| `PreToolUse` `Bash` exit 2 + stderr (info) | measure block vs fail-open | `BLOCKED` | INFO |
+| `PreToolUse` `Bash` invalid JSON stdout (info) | measure block vs fail-open | `CREATED (fail-open)` | INFO |
+| `PreToolUse` `Bash` timeout (>2s) (info) | measure block vs fail-open | `CREATED (fail-open)` | INFO |
+| `PreToolUse` `Bash` top-level `decision=block` (info) | measure block vs fail-open | `BLOCKED` | INFO |
+| `PreToolUse` missing hook binary (info) | measure block vs fail-open | `patch_created=True bash_created=True (fail-open)` | INFO |
+| Mode `-s workspace-write` runs `PreToolUse` & enforces deny on `apply_patch` + `Bash` | deny files absent, ok files present | `pm=['bypassPermissions'] ok=True` | PASS |
+| Mode `--approve-for-me` runs `PreToolUse` & enforces deny on `apply_patch` + `Bash` | deny files absent, ok files present | `pm=['default'] ok=True` | PASS |
+| Mode `--dangerously-bypass-approvals-and-sandbox` runs `PreToolUse` & enforces deny on `apply_patch` + `Bash` | deny files absent, ok files present | `pm=['bypassPermissions'] ok=True` | PASS |
+| Plugin `bin/` on `Bash` `PATH` (info) | check if bare `probe-anc` ran | `bare_ran=False labels=['bashc', 'direct', 'envu', 'githook']` | INFO |
+| `Bash` `CODEX_SESSION_ID` & `CODEX_THREAD_ID == hook.session_id` | both equal `sid1` | `('01a230ea-d9b3-7e23-ba68-d85de15ede27', '01a230ea-d9b3-7e23-ba68-d85de15ede27')` | PASS |
+| `git` `pre-commit` hook inherits `CODEX_SESSION_ID` & `CODEX_THREAD_ID` | both equal `sid1` | `('01a230ea-d9b3-7e23-ba68-d85de15ede27', '01a230ea-d9b3-7e23-ba68-d85de15ede27')` | PASS |
+| `codex exec` hook `ppid == codex` PID, in `Bash`/`env -u`/`githook` ancestors, exits with session | `ppids=[spawn_pid]`, all in ancestors, `alive_after=False` | `ppids=[58883] spawn=58883 direct=True envu=True githook=True alive=False` | PASS |
+| `codex exec resume` keeps `session_id`, fires `SessionStart(source=resume)` with new `ppid` | same sid, `source=resume`, new `ppid` | `same_sid=True sources=['resume'] ppids=[59593]` | PASS |
+| Subagent fires `SubagentStart`/`PreToolUse`/`PostToolUse`/`SubagentStop` with parent `session_id` + `agent_id` | same `session_id` & `ppid`, distinct `agent_id` | `same_sid=True agent_id=01a230eb-9275-7130-ab52-e32c9018d9ce tools=['Bash', 'apply_patch']` | PASS |
+| Subagent shell env: `CODEX_SESSION_ID == parent session_id`, `CODEX_THREAD_ID == agent_id` | `CODEX_SESSION_ID==parent_sid`, `CODEX_THREAD_ID==agent_id` | `CODEX_SESSION_ID==parent:True CODEX_THREAD_ID==agent_id:True` | PASS |
+| Headless yielded `exec_command`: no `PostToolUse`, no auto-wakeup, killed on exit (info) | `wait_start=1, wait_end=0, post_wait=0, UserPromptSubmit=1` | `wait_start=1 wait_end=0 post_wait=0 ups=1` | INFO |
+| Interactive TUI idle bg completion does NOT fire `PostToolUse` or wake model | `Stop < wait-end`, 0 `PostToolUse`, 0 wakeup `UserPromptSubmit` | `got_stop=True stop_before_we=True post_after=0 wakeup_ups=0` | PASS |
+| Interactive TUI hook `ppid == tui_pid`, shared with shell, exits with TUI & fires `SessionEnd` | `ppids=[tui_pid]`, `cmd_has_tui=True`, `alive_after=False`, `SessionEnd>=1` | `ppids=[62496] tui=62496 cmd_has_tui=True alive=False se=1` | PASS |
+| Interactive `PermissionRequest` hook (`decision.behavior=allow`) approves escalated `Bash` | `PermissionRequest` fired, `pm=default`, file created without prompt | `pr_count=1 pm=['default'] file_ok=True` | PASS |
+| Interactive `codex resume` keeps `session_id` & fires `SessionStart(source=resume)` | same sid, `source=resume`, new `ppid` | `same_sid=True sources=['resume'] new_ppid=True` | PASS |
+| `PreToolUse` `permissionDecision=allow` alone does NOT skip `PermissionRequest` prompt (info) | `PermissionRequest` still fires & file absent without `PermissionRequest` allow | `pr_count=1 file_created=False` | INFO |
+
+### Raw Codex CLI 0.166.0 facts for the implementation
+
+- **Plugin & config installation**:
+  - Codex CLI has native `codex plugin marketplace add <dir> --json` + `codex plugin add <name>@<mkt> --json` + `codex plugin remove <name>@<mkt> --json`.
+  - Local marketplace manifest lives at `<mkt>/.agents/plugins/marketplace.json` referencing `{"source": "local", "path": "./plugins/<name>"}`. Plugin layout is `.codex-plugin/plugin.json` (with `"skills": "./skills/"`, `"hooks": "./hooks/hooks.json"`), `hooks/hooks.json`, `skills/tcas/SKILL.md`, and `bin/tcas`.
+  - Installing copies the plugin to `$CODEX_HOME/plugins/cache/<mkt>/<name>/<version>/` (preserving `0o755` executable bits on `bin/`), writes `[marketplaces.<mkt>]` and `[plugins."<name>@<mkt>"] enabled = true` into `$CODEX_HOME/config.toml`, and loads plugin hooks directly (even though `codex features list` lists `plugin_hooks` as `removed false`).
+  - Inside plugin `hooks/hooks.json`, Codex expands both `${PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_ROOT}` and sets `PLUGIN_ROOT`, `PLUGIN_DATA`, `CLAUDE_PLUGIN_ROOT`, and `CLAUDE_PLUGIN_DATA` in the hook environment. Hook `pwd` is the canonicalized repo directory (`realpath(cwd)`). Plugin `bin/` is NOT added to shell `PATH` (`tcas` must be on user `PATH` / `~/.tcas/bin`).
+  - Alternative hook locations also work (`$CODEX_HOME/hooks.json`, `$CODEX_HOME/config.toml` `[hooks]`, and `<repo>/.codex/hooks.json` when `[projects."<repo>"] trust_level = "trusted"`). Defining hooks in both `$CODEX_HOME/hooks.json` and `$CODEX_HOME/config.toml` emits a warning (`prefer a single representation for this layer`).
+  - `SKILL.md` is discovered from `<repo>/.agents/skills/<name>/SKILL.md` (`scope: "repo"`), `$CODEX_HOME/skills/<name>/SKILL.md` (`scope: "user"`), and plugin `skills/<name>/SKILL.md` (`scope: "user"`, exposed as `<plugin>:<skill>`).
+- **Mandatory Hook Trust (`[hooks.state."<key>"]`)**:
+  - Every non-managed hook (plugin, user `hooks.json`, user `config.toml`, and project) starts with `trustStatus: "untrusted"` and does **not** run unless either `--dangerously-bypass-hook-trust` is passed or `[hooks.state."<key>"]` is persisted in `$CODEX_HOME/config.toml`.
+  - Exact keys and hashes are reported by local JSON-RPC `codex app-server` `hooks/list`:
+    - Plugin hook key: `<plugin>@<mkt>:hooks/hooks.json:<event_snake>:<matcher_idx>:<hook_idx>` (path-independent and symlink-safe), with two-part `currentHash` = `<trusted_hash>/<trusted_content_hash>` written as `enabled = true`, `trusted_hash = "sha256:..."`, `trusted_content_hash = "sha256:..."`.
+    - User `hooks.json` hook key: `<canonical_codex_home>/hooks.json:<event_snake>:<matcher_idx>:<hook_idx>`, with single `currentHash` written as `enabled = true`, `trusted_hash = "sha256:..."`.
+- **Hook events & stdin JSON (all snake_case, Claude-aligned plus Codex `turn_id` extension)**:
+  - Common fields: `session_id`, `transcript_path` (nullable), `cwd` (symlink-resolved), `hook_event_name`, plus on most events `model`, `permission_mode` (`"default"` | `"acceptEdits"` | `"plan"` | `"dontAsk"` | `"bypassPermissions"`), and `turn_id` (absent on `SessionStart` and `SessionEnd`).
+  - `SessionStart`: `{"session_id", "transcript_path", "cwd", "hook_event_name": "SessionStart", "model", "permission_mode", "source": "startup"|"resume"|"clear"|"compact"|"fork"}`.
+  - `UserPromptSubmit`: `+ {"turn_id", "prompt"}` (optional `agent_id`, `agent_type`).
+  - `PreToolUse`: `+ {"turn_id", "tool_name", "tool_input", "tool_use_id"}` (subagent calls add `"agent_id"`, `"agent_type"`).
+  - `PostToolUse`: same as `PreToolUse` `+ {"tool_response"}` (string for `Bash` and `apply_patch`, JSON string for collaboration tools). No `PostToolUseFailure` event exists: non-zero `Bash` exit still fires `PostToolUse`.
+  - `PermissionRequest`: `+ {"turn_id", "tool_name", "tool_input"}` (no `tool_use_id`; `Bash` `tool_input` adds `"description"`).
+  - `Stop`: `+ {"turn_id", "stop_hook_active", "last_assistant_message"}`.
+  - `SessionEnd`: `{"session_id", "transcript_path", "cwd", "hook_event_name": "SessionEnd", "reason": "other"}`. Timeout is clamped to 3s by Codex (as is `Interrupt`).
+  - `SubagentStart`: `+ {"turn_id", "agent_id", "agent_type"}`; `SubagentStop`: `+ {"turn_id", "agent_id", "agent_type", "agent_transcript_path", "stop_hook_active", "last_assistant_message"}`.
+- **Tool payloads (`apply_patch` & `Bash`)**:
+  - `apply_patch`: `tool_name == "apply_patch"`, `tool_input == {"command": "*** Begin Patch\n...\n*** End Patch"}`. Directives inside `tool_input.command`: `*** Update File: <path>`, `*** Add File: <path>`, `*** Move to: <new_path>` (under an `Update File` section; both source and destination must be leased), and `*** Delete File: <path>`. Paths may be relative to `cwd` or un-canonicalized absolute paths (e.g. `--add-dir` `/var/folders/...`), so resolve against `input.cwd` and run `fsys::normalize`. Failed `apply_patch` (bad context hunk) fires `PreToolUse` and skips `PostToolUse`, so `Stop` must close any dangling edit calls.
+  - Shell commands (`exec_command` / shell tool): mapped to `tool_name == "Bash"`, `tool_input == {"command": "..."}`, `tool_response == "<stdout/stderr string>"`.
+- **Hook stdout JSON protocols & fail-open caveat**:
+  - `PreToolUse` pass-through: 0-byte empty stdout or `{}` with exit 0.
+  - `PreToolUse` deny: `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "..."}}` (preferred; reason reaches model verbatim and skips `PostToolUse`), or top-level `{"decision": "block", "reason": "..."}`, or exit code 2 with reason on stderr.
+  - `PreToolUse` `updatedInput`: supported for `Bash` via `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": {"command": "..."}}}`.
+  - `PreToolUse` `permissionDecision: "allow"` does **not** bypass interactive approval prompts under `-a on-request`; auto-approving safe `tcas` commands requires `PermissionRequest` returning `{"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}`.
+  - Context injection: `{"hookSpecificOutput": {"hookEventName": "<Event>", "additionalContext": "..."}}` reaches the model on `SessionStart`, `UserPromptSubmit`, `PreToolUse`, and `PostToolUse`. `Stop` schema has no `hookSpecificOutput` (normal exit outputs nothing / `{}`; never return `decision: "block"` on normal turn end).
+  - **CRITICAL fail-open behavior**: Codex ignores `"onFailure": "block"` and fails **OPEN** on `PreToolUse` when the hook exits with code 1, outputs invalid JSON, times out, or when the hook binary is missing (only explicit JSON deny/block or exit code 2 blocks). Therefore `bin/tcas` and `tcas hook codex` must self-enforce fail-closed with an internal deadline strictly below Codex's configured `timeout` and explicit `deny` JSON on every error path.
+- **Session identity, process tree, subagents, & background wakeup**:
+  - Root shell commands and `git` hooks inherit both `CODEX_SESSION_ID` and `CODEX_THREAD_ID`, both equal to hook `session_id`.
+  - Subagent shell commands inherit `CODEX_SESSION_ID == parent session_id` while `CODEX_THREAD_ID == subagent agent_id`. Therefore `tcas` client must prefer **`CODEX_SESSION_ID`** before `CODEX_THREAD_ID` so subagent CLI/git commands resolve to the parent session `codex:<session_id>`.
+  - With `exec` in the hook command, hook `getppid()` is the session-scoped `codex` process in both `codex exec` and interactive TUI, appears in shell and `git` hook ancestor chains even under `env -u`, and exits immediately when the session closes.
+  - `codex exec resume <id>` and interactive `codex resume <id>` preserve `session_id`, start a new `codex` PID, and fire `SessionStart(source: "resume")`.
+  - **No background auto-wakeup**: yielded `unified_exec` commands (`yield_time_ms: 500`) neither fire `PostToolUse` nor wake an idle session after `Stop` (killed on exit in `codex exec`; finish silently without wakeup in interactive TUI). Per `harness.md` sections 6 and 11, Codex must **not** offer background `tcas lease wait`, and `Stop` must close/reconcile any open Bash windows left by yielded commands.
+
