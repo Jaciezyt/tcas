@@ -1013,6 +1013,8 @@ pub const SESSION_VARS: &[&str] = &[
     "TCAS_SESSION",
     "CLAUDE_CODE_SESSION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "CODEX_SESSION_ID",
+    "CODEX_THREAD_ID",
     "TCAS_HOOK_PID",
 ];
 
@@ -2005,6 +2007,8 @@ mod tests {
             "TCAS_SESSION=claude:victim tcas status",
             "export CLAUDE_CODE_SESSION_ID=victim",
             "unset ANTIGRAVITY_CONVERSATION_ID",
+            "CODEX_SESSION_ID=fake tcas whoami",
+            "env -u CODEX_THREAD_ID git commit -m x",
             "env -u TCAS_SESSION git commit -m x",
             "env -i git commit -m x",
         ] {

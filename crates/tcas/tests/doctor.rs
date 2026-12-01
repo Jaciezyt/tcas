@@ -49,6 +49,20 @@ fn plugin_path_writes_skill_md() {
     assert!(agy_dir.join("bin/tcas").is_file());
     let agy_skill = std::fs::read_to_string(agy_dir.join("skills/tcas/SKILL.md")).unwrap();
     assert!(agy_skill.contains("WaitMsBeforeAsync: 500"), "{agy_skill}");
+
+    let oc = t.cmd(None, &["plugin", "path", "codex"]).env("HOME", &uhome).output().unwrap();
+    assert!(oc.status.success(), "{}", String::from_utf8_lossy(&oc.stderr));
+    let codex_dir = Path::new(std::str::from_utf8(&oc.stdout).unwrap().trim());
+    assert_eq!(codex_dir, t.home.join("plugins/codex"));
+    assert!(codex_dir.join(".codex-plugin/plugin.json").is_file());
+    assert!(codex_dir.join("hooks/hooks.json").is_file());
+    assert!(codex_dir.join("bin/tcas").is_file());
+    assert!(
+        std::fs::metadata(codex_dir.join("bin/tcas")).unwrap().permissions().mode() & 0o111 != 0
+    );
+    let codex_skill = std::fs::read_to_string(codex_dir.join("skills/tcas/SKILL.md")).unwrap();
+    assert!(codex_skill.contains("apply_patch"), "{codex_skill}");
+    assert!(codex_skill.contains("Do **not** run `tcas lease wait` in Codex"), "{codex_skill}");
 }
 
 #[test]
@@ -199,6 +213,8 @@ fn doctor_stopped_running_malformed_toml_and_old_git() {
     assert_eq!(rj["workspace"]["repos"][0]["hooks_installed"], true);
     assert!(rj["agy"].is_object(), "doctor JSON must include agy section: {rj}");
     assert_eq!(rj["agy"]["minimum_version"], "1.5.16");
+    assert!(rj["codex"].is_object(), "doctor JSON must include codex section: {rj}");
+    assert_eq!(rj["codex"]["minimum_version"], "0.166.0");
     let problems = rj["problems"].as_array().unwrap();
     assert!(!problems.is_empty(), "expected parse problem for malformed .tcas.toml: {rj}");
     assert!(problems.iter().any(|p| p.as_str().unwrap_or("").contains(".tcas.toml")), "{rj}");
@@ -359,6 +375,222 @@ exit 0
     assert_eq!(dj_ok["agy"]["installed_hooks_ok"], true);
     assert_eq!(dj_ok["agy"]["installed_bin_executable"], true);
     assert_eq!(dj_ok["agy"]["tcas_on_path"], true);
+}
+
+#[test]
+fn plugin_install_codex_and_doctor_checks() {
+    let t = T::new();
+    let uhome = setup_fake_home(&t);
+    let codex_home = t.root.join("isolated_codex_home");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(
+        codex_home.join("config.toml"),
+        "# keep user comment\nmodel = \"gpt-6.1-sol\"\n\n[hooks.state.\"user:custom:stop:0:0\"]\nenabled = true\ntrusted_hash = \"sha256:userhook\"\n",
+    )
+    .unwrap();
+
+    let bin = t.root.join("mockcodex");
+    std::fs::create_dir_all(&bin).unwrap();
+    let calls_log = t.root.join("codex_calls.log");
+    let mkt_state = t.root.join("codex_mkt_root.txt");
+
+    let mock_codex = format!(
+        r#"#!/bin/sh
+echo "$@" >> "{calls}"
+ch="${{CODEX_HOME:-$HOME/.codex}}"
+case "$1" in
+  "--version")
+    echo "codex-cli 0.166.0"
+    exit 0
+    ;;
+  "plugin")
+    case "$2" in
+      "marketplace")
+        case "$3" in
+          "list")
+            if [ -f "{mkt_state}" ]; then
+              r=$(cat "{mkt_state}")
+              printf '{{"marketplaces":[{{"name":"tcas","root":"%s"}}]}}\n' "$r"
+            else
+              printf '{{"marketplaces":[]}}\n'
+            fi
+            exit 0
+            ;;
+          "add")
+            printf '%s' "$4" > "{mkt_state}"
+            printf '{{"marketplaceName":"tcas","installedRoot":"%s","alreadyAdded":false}}\n' "$4"
+            exit 0
+            ;;
+          "remove")
+            rm -f "{mkt_state}"
+            printf '{{"marketplaceName":"tcas","installedRoot":null}}\n'
+            exit 0
+            ;;
+        esac
+        ;;
+      "add")
+        r=$(cat "{mkt_state}")
+        inst="$ch/plugins/cache/tcas/tcas/0.1.0"
+        rm -rf "$inst"
+        mkdir -p "$inst"
+        cp -R "$r/plugins/tcas/." "$inst/"
+        chmod 0755 "$inst/bin/tcas"
+        printf '{{"pluginId":"tcas@tcas","name":"tcas","marketplaceName":"tcas","version":"0.1.0","installedPath":"%s"}}\n' "$inst"
+        exit 0
+        ;;
+      "remove")
+        rm -rf "$ch/plugins/cache/tcas"
+        printf '{{"pluginId":"tcas@tcas","name":"tcas","marketplaceName":"tcas"}}\n'
+        exit 0
+        ;;
+    esac
+    ;;
+  "app-server")
+    exec python3 -c '
+import json, os, re, sys
+ch = sys.argv[1]
+hj_path = os.path.join(ch, "plugins/cache/tcas/tcas/0.1.0/hooks/hooks.json")
+with open(hj_path, "r", encoding="utf-8") as f:
+    hj = json.load(f)
+def snake(s):
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", s).lower()
+hooks = []
+for ev, groups in hj.get("hooks", {{}}).items():
+    for mi, g in enumerate(groups):
+        for hi, _ in enumerate(g.get("hooks", [])):
+            hooks.append({{
+                "key": f"tcas@tcas:hooks/hooks.json:{{snake(ev)}}:{{mi}}:{{hi}}",
+                "pluginId": "tcas@tcas",
+                "currentHash": f"sha256:th_{{snake(ev)}}_{{mi}}_{{hi}}/sha256:tch_bin",
+                "trustStatus": "untrusted",
+            }})
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    if msg.get("id") == 2:
+        print(json.dumps({{"jsonrpc": "2.0", "id": 2, "result": {{"data": [{{"hooks": hooks}}]}}}}), flush=True)
+        break
+' "$ch"
+    ;;
+esac
+exit 0
+"#,
+        calls = calls_log.display(),
+        mkt_state = mkt_state.display(),
+    );
+    write_exec(&bin.join("codex"), &mock_codex);
+    let path_env = format!("{}:{}", bin.display(), path_with_tcas());
+
+    // Session callers via CODEX_SESSION_ID or CODEX_THREAD_ID are refused with exit code 6.
+    for (k, v) in [("CODEX_SESSION_ID", "sess-123"), ("CODEX_THREAD_ID", "thr-456")] {
+        let sess_try = t
+            .cmd(None, &["plugin", "install", "codex"])
+            .env("HOME", &uhome)
+            .env("CODEX_HOME", &codex_home)
+            .env(k, v)
+            .output()
+            .unwrap();
+        assert_eq!(sess_try.status.code(), Some(6), "{k}={v}");
+    }
+    assert!(t.pid().is_none());
+
+    // First install -> action = "installed", hooks_trusted = true
+    let out1 = t
+        .cmd(None, &["--json", "plugin", "install", "codex"])
+        .env("HOME", &uhome)
+        .env("CODEX_HOME", &codex_home)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let j1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(j1["harness"], "codex");
+    assert_eq!(j1["action"], "installed");
+    assert_eq!(j1["enabled"], true);
+    assert_eq!(j1["hooks_trusted"], true);
+
+    let cfg_text = std::fs::read_to_string(codex_home.join("config.toml")).unwrap();
+    assert!(cfg_text.contains("# keep user comment"), "{cfg_text}");
+    assert!(cfg_text.contains("user:custom:stop:0:0"), "{cfg_text}");
+    assert!(cfg_text.contains("tcas@tcas:hooks/hooks.json:pre_tool_use:0:0"), "{cfg_text}");
+
+    let d_ok = t
+        .cmd(None, &["--json", "doctor"])
+        .env("HOME", &uhome)
+        .env("CODEX_HOME", &codex_home)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    let dj_ok: Value = serde_json::from_slice(&d_ok.stdout).unwrap();
+    assert_eq!(dj_ok["codex"]["installed"], true);
+    assert_eq!(dj_ok["codex"]["version"], "0.166.0");
+    assert_eq!(dj_ok["codex"]["meets_minimum"], true);
+    assert_eq!(dj_ok["codex"]["tested"], true);
+    assert_eq!(dj_ok["codex"]["plugin_files_ok"], true);
+    assert_eq!(dj_ok["codex"]["marketplace_installed"], true);
+    assert_eq!(dj_ok["codex"]["plugin_installed"], true);
+    assert_eq!(dj_ok["codex"]["plugin_enabled"], true);
+    assert_eq!(dj_ok["codex"]["installed_hooks_ok"], true);
+    assert_eq!(dj_ok["codex"]["hooks_trusted"], true);
+    assert_eq!(dj_ok["codex"]["installed_skills_ok"], true);
+    assert_eq!(dj_ok["codex"]["cache_bin_executable"], true);
+    assert_eq!(dj_ok["codex"]["tcas_on_path"], true);
+
+    let d_human = t
+        .cmd(None, &["doctor"])
+        .env("HOME", &uhome)
+        .env("CODEX_HOME", &codex_home)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    let dh = String::from_utf8_lossy(&d_human.stdout);
+    assert!(dh.contains("codex      0.166.0 (minimum 0.166.0: ok; tested 0.166.0: yes)"), "{dh}");
+    assert!(dh.contains("installed (0.1.0), enabled, hooks trusted"), "{dh}");
+
+    // Drop trust hashes from config.toml -> doctor flags `hooks_trusted = false` and `UNTRUSTED`,
+    // then re-running `tcas plugin install codex` restores trust ("updated").
+    std::fs::write(
+        codex_home.join("config.toml"),
+        "[marketplaces.tcas]\nsource_type = \"local\"\nsource = \"/tmp\"\n\n[plugins.\"tcas@tcas\"]\nenabled = true\n",
+    )
+    .unwrap();
+    let d_untrusted = t
+        .cmd(None, &["--json", "doctor"])
+        .env("HOME", &uhome)
+        .env("CODEX_HOME", &codex_home)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    let dj_un: Value = serde_json::from_slice(&d_untrusted.stdout).unwrap();
+    assert_eq!(dj_un["codex"]["plugin_installed"], true);
+    assert_eq!(dj_un["codex"]["hooks_trusted"], false);
+
+    let out2 = t
+        .cmd(None, &["plugin", "install", "codex"])
+        .env("HOME", &uhome)
+        .env("CODEX_HOME", &codex_home)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("updated codex plugin tcas@tcas"));
+
+    let d_restored = t
+        .cmd(None, &["--json", "doctor"])
+        .env("HOME", &uhome)
+        .env("CODEX_HOME", &codex_home)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    let dj_res: Value = serde_json::from_slice(&d_restored.stdout).unwrap();
+    assert_eq!(dj_res["codex"]["hooks_trusted"], true);
 }
 
 #[test]

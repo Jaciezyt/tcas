@@ -28,6 +28,8 @@ pub fn session_from_env() -> Option<String> {
     var("TCAS_SESSION")
         .or_else(|| var("CLAUDE_CODE_SESSION_ID").map(|v| format!("claude:{v}")))
         .or_else(|| var("ANTIGRAVITY_CONVERSATION_ID").map(|v| format!("agy:{v}")))
+        .or_else(|| var("CODEX_SESSION_ID").map(|v| format!("codex:{v}")))
+        .or_else(|| var("CODEX_THREAD_ID").map(|v| format!("codex:{v}")))
 }
 
 impl Client {
@@ -74,7 +76,11 @@ impl Client {
         c.env_remove("TCAS_SESSION")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-            .env_remove("ANTIGRAVITY_AGENT");
+            .env_remove("ANTIGRAVITY_AGENT")
+            .env_remove("CODEX_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CODEX_SANDBOX")
+            .env_remove("CODEX_CI");
         for v in tcasd::git::LOCAL_VARS {
             c.env_remove(v);
         }

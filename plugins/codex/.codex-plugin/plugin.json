@@ -1,0 +1,7 @@
+{
+  "name": "tcas",
+  "version": "0.1.0",
+  "description": "Leases on files and directories, so several Codex sessions can share a checkout without overwriting each other's work.",
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json"
+}

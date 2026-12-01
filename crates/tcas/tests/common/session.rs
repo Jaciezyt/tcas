@@ -92,6 +92,11 @@ impl<'a> S<'a> {
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("ANTIGRAVITY_CONVERSATION_ID")
             .env_remove("ANTIGRAVITY_AGENT")
+            .env_remove("CODEX_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CODEX_SANDBOX")
+            .env_remove("CODEX_CI")
+            .env_remove("CODEX_HOME")
             .env_remove("TCAS_DISABLE")
             .env_remove("CLAUDE_ENV_FILE")
             .stdin(Stdio::piped())
@@ -261,7 +266,15 @@ impl<'a> S<'a> {
         let sid = self.sid();
         let mut env_set: Vec<(&str, &str)> = vec![("TCAS_HOME", home_s.as_str()), ("TCAS_SESSION", sid.as_str())];
         env_set.extend_from_slice(extra_env);
-        let env_unset = ["CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_AGENT"];
+        let env_unset = [
+            "CLAUDE_CODE_SESSION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_AGENT",
+            "CODEX_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "CODEX_SANDBOX",
+            "CODEX_CI",
+        ];
         self.runner.run_job(&JobSpec {
             cwd: &self.cwd,
             prog: TCAS,
@@ -276,7 +289,15 @@ impl<'a> S<'a> {
         let home_s = self.t.home.to_string_lossy().into_owned();
         let sid = self.sid();
         let env_set = [("TCAS_HOME", home_s.as_str()), ("TCAS_SESSION", sid.as_str())];
-        let env_unset = ["CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_AGENT"];
+        let env_unset = [
+            "CLAUDE_CODE_SESSION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_AGENT",
+            "CODEX_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "CODEX_SANDBOX",
+            "CODEX_CI",
+        ];
         self.runner.spawn_job(&JobSpec {
             cwd: &self.cwd,
             prog: TCAS,

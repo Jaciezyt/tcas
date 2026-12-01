@@ -1121,7 +1121,7 @@ mod tests {
         cli_b.flush().unwrap();
         let h_b = std::thread::spawn(move || crate::server::serve_connection(d, srv_b));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while d.waits().list.len() < 1 && std::time::Instant::now() < deadline {
+        while d.waits().list.is_empty() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(d.waits().list.len(), 1);

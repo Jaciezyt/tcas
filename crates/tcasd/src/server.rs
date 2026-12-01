@@ -24,6 +24,10 @@ pub fn scrub_env() {
         "CLAUDE_CODE_SESSION_ID".into(),
         "ANTIGRAVITY_CONVERSATION_ID".into(),
         "ANTIGRAVITY_AGENT".into(),
+        "CODEX_SESSION_ID".into(),
+        "CODEX_THREAD_ID".into(),
+        "CODEX_SANDBOX".into(),
+        "CODEX_CI".into(),
     ];
     names.extend(git::strip_list());
     for n in names {

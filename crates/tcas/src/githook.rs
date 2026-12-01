@@ -102,7 +102,9 @@ pub fn run(name: &str, args: &[String]) -> i32 {
     let blocking_hook = matches!(hook.as_str(), "pre-commit" | "pre-rebase" | "stash");
     let in_session = c.session.is_some()
         || std::env::var_os("CLAUDECODE").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("ANTIGRAVITY_AGENT").is_some_and(|v| !v.is_empty());
+        || std::env::var_os("ANTIGRAVITY_AGENT").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("CODEX_SANDBOX").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("CODEX_CI").is_some_and(|v| !v.is_empty());
 
     enum HookFail {
         Unreachable(String),

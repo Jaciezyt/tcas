@@ -4,7 +4,7 @@
 # Execution order (strictly ordered so no broken git hooks or stale harness
 # plugin registrations remain):
 #   1. Discover all registered workspaces/repositories and remove TCAS git hooks.
-#   2. Uninstall Claude Code and AGY plugins, caches, and JSON entries.
+#   2. Uninstall Claude Code, AGY, and Codex plugins, caches, and config entries.
 #   3. Stop running `tcasd` daemon.
 #   4. Remove `$TCAS_HOME` (default: `~/.tcas`).
 #   5. Remove `tcas` and `tcasd` binaries across standard install locations.
@@ -44,7 +44,7 @@ die() {
   exit 1
 }
 
-if [ -n "${TCAS_SESSION:-}" ] || [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] || [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] || [ -n "${ANTIGRAVITY_AGENT:-}" ]; then
+if [ -n "${TCAS_SESSION:-}" ] || [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] || [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] || [ -n "${ANTIGRAVITY_AGENT:-}" ] || [ -n "${CODEX_SESSION_ID:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ]; then
   printf 'error: uninstall.sh is only for the user and cannot be run inside an agent session.\n' >&2
   exit 6
 fi
@@ -98,7 +98,7 @@ if [ "${ASSUME_YES}" -eq 0 ]; then
   if [ ! -t 0 ]; then
     die "non-interactive stdin detected; pass --yes to confirm uninstallation"
   fi
-  printf 'This will remove TCAS git hooks, Claude/AGY plugins, stop tcasd, delete %s, and remove tcas/tcasd binaries.\n' "${TCAS_HOME_DIR}"
+  printf 'This will remove TCAS git hooks, Claude/AGY/Codex plugins, stop tcasd, delete %s, and remove tcas/tcasd binaries.\n' "${TCAS_HOME_DIR}"
   if [ "${PURGE_WS_CONFIG}" -eq 1 ]; then
     printf 'Workspace .tcas.toml files in registered roots will ALSO be deleted (--purge-workspace-config).\n'
   else
@@ -359,12 +359,15 @@ while IFS= read -r root_dir; do
 done < "${ROOTS_UNIQ}"
 
 # ---------------------------------------------------------------------------
-# Step 2: Uninstall all agent plugins (CLI + directory & JSON fallback)
+# Step 2: Uninstall all agent plugins (CLI + directory & config fallback)
 # ---------------------------------------------------------------------------
-log "Step 2/5: Uninstalling Claude Code and AGY plugins"
+log "Step 2/5: Uninstalling Claude Code, AGY, and Codex plugins"
+
+CODEX_HOME_DIR="$(expand_tilde "${CODEX_HOME:-${HOME}/.codex}")"
+CODEX_HOME_DIR="${CODEX_HOME_DIR%/}"
 
 if [ -n "${TCAS_BIN}" ]; then
-  if "${TCAS_BIN}" plugin uninstall all >/dev/null 2>&1; then
+  if CODEX_HOME="${CODEX_HOME_DIR}" "${TCAS_BIN}" plugin uninstall all >/dev/null 2>&1; then
     append_line_if_nonempty "tcas plugin uninstall all" "${PLUGINS_CLEANED}"
   fi
 else
@@ -375,15 +378,23 @@ else
   if command -v agy >/dev/null 2>&1; then
     agy plugin uninstall tcas >/dev/null 2>&1 || true
   fi
+  if command -v codex >/dev/null 2>&1; then
+    CODEX_HOME="${CODEX_HOME_DIR}" codex plugin remove tcas@tcas --json >/dev/null 2>&1 || true
+    CODEX_HOME="${CODEX_HOME_DIR}" codex plugin marketplace remove tcas --json >/dev/null 2>&1 || true
+  fi
 fi
 
 for pdir in \
   "${TCAS_HOME_DIR}/plugins/claude" \
   "${TCAS_HOME_DIR}/plugins/.claude-plugin" \
   "${TCAS_HOME_DIR}/plugins/tcas" \
+  "${TCAS_HOME_DIR}/plugins/codex" \
+  "${TCAS_HOME_DIR}/plugins/codex-marketplace" \
   "${HOME}/.claude/plugins/cache/tcas" \
   "${HOME}/.claude/plugins/marketplaces/tcas" \
-  "${HOME}/.gemini/config/plugins/tcas"
+  "${HOME}/.gemini/config/plugins/tcas" \
+  "${CODEX_HOME_DIR}/plugins/cache/tcas" \
+  "${CODEX_HOME_DIR}/plugins/marketplaces/tcas"
 do
   if [ -e "${pdir}" ] || [ -L "${pdir}" ]; then
     rm -rf "${pdir}"
@@ -392,13 +403,14 @@ do
 done
 
 if command -v python3 >/dev/null 2>&1; then
-  python3 - "${HOME}" "${PLUGINS_CLEANED}" <<'PY' || true
+  python3 - "${HOME}" "${CODEX_HOME_DIR}" "${PLUGINS_CLEANED}" <<'PY' || true
 import json
 import os
+import re
 import sys
 import tempfile
 
-uhome, cleaned_log = sys.argv[1:3]
+uhome, codex_dir, cleaned_log = sys.argv[1:4]
 
 def edit_json(path, mutator):
     if not os.path.isfile(path):
@@ -526,6 +538,94 @@ edit_json(os.path.join(claude_dir, "plugins", "installed_plugins.json"), clean_i
 edit_json(os.path.join(claude_dir, "plugins", "known_marketplaces.json"), clean_known_mkts)
 edit_json(os.path.join(claude_dir, "settings.json"), clean_claude_settings)
 edit_json(os.path.join(uhome, ".gemini", "config", "config.json"), clean_agy_cfg)
+
+def clean_codex_hooks_json(v):
+    if not isinstance(v, dict):
+        return False
+    hooks = v.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    changed = False
+    for ev in list(hooks.keys()):
+        groups = hooks.get(ev)
+        if not isinstance(groups, list):
+            continue
+        new_groups = []
+        for g in groups:
+            if not isinstance(g, dict) or not isinstance(g.get("hooks"), list):
+                new_groups.append(g)
+                continue
+            hs = g["hooks"]
+            kept = [
+                h for h in hs
+                if not (
+                    isinstance(h, dict)
+                    and isinstance(h.get("command"), str)
+                    and "hook codex" in h["command"]
+                    and "tcas" in h["command"]
+                )
+            ]
+            if len(kept) != len(hs):
+                changed = True
+            if kept:
+                g2 = dict(g)
+                g2["hooks"] = kept
+                new_groups.append(g2)
+            else:
+                changed = True
+        if new_groups:
+            hooks[ev] = new_groups
+        else:
+            del hooks[ev]
+            changed = True
+    return changed
+
+def clean_codex_config_toml(path):
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read()
+    except Exception:
+        return
+    header_re = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+    drop_re = re.compile(
+        r'^(?:marketplaces\.tcas|marketplaces\."tcas"|plugins\."tcas@tcas"|plugins\.tcas|plugins\."tcas"|hooks\.state\."tcas@tcas:[^"]*")\s*$'
+    )
+    out_lines = []
+    skip = False
+    changed = False
+    for line in raw.splitlines(keepends=True):
+        m = header_re.match(line)
+        if m is not None:
+            sec = m.group(1).strip()
+            if drop_re.match(sec):
+                skip = True
+                changed = True
+                continue
+            skip = False
+        if not skip:
+            out_lines.append(line)
+    if not changed:
+        return
+    updated = "".join(out_lines)
+    parent = os.path.dirname(path) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".tcas-clean-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(updated)
+        os.replace(tmp_path, path)
+        with open(cleaned_log, "a", encoding="utf-8") as logf:
+            logf.write(path + "\n")
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+if codex_dir:
+    edit_json(os.path.join(codex_dir, "hooks.json"), clean_codex_hooks_json)
+    clean_codex_config_toml(os.path.join(codex_dir, "config.toml"))
 PY
 fi
 

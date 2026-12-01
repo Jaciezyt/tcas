@@ -290,7 +290,7 @@ pub fn identify(
                     };
                     let same_ws = |s: &store::SessionRow| -> bool {
                         let Some(target_ws) = cwd_ws.as_deref() else { return false };
-                        if s.cwd.as_deref().and_then(&ws_of_path).as_deref() == Some(target_ws) {
+                        if s.cwd.as_deref().and_then(ws_of_path).as_deref() == Some(target_ws) {
                             return true;
                         }
                         let in_sw: i64 = c

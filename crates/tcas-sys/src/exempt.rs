@@ -61,6 +61,14 @@ pub fn global_list(cfg: &GlobalConfig, home: &Home) -> (Vec<ExemptDir>, Vec<Stri
             let written = tilde(&a, uhome.as_deref());
             push(&mut out, &a, &written, "built-in: atc directory");
         }
+        if let Some(c) = std::env::var_os("CODEX_HOME").filter(|c| !c.is_empty()) {
+            let raw = c.to_string_lossy();
+            let c = expand(&raw, uhome.as_deref()).unwrap_or_else(|| PathBuf::from(&c));
+            if c.is_absolute() {
+                let written = tilde(&c, uhome.as_deref());
+                push(&mut out, &c, &written, "built-in: harness directory");
+            }
+        }
         if let Some(h) = &uhome {
             push(&mut out, &h.join(".atc"), "~/.atc", "built-in: atc directory");
             for d in [".claude", ".gemini", ".codex"] {

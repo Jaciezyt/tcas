@@ -8,6 +8,7 @@ pub mod exempt;
 pub mod guard;
 pub mod human;
 pub mod lease;
+pub mod patch;
 pub mod pathfmt;
 pub mod protect;
 pub mod proto;

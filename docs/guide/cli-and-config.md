@@ -48,8 +48,10 @@ TCAS 通过以下顺序识别命令发起者（可用 `tcas whoami` 验证）：
 1. 环境变量 `TCAS_SESSION`
 2. 环境变量 `CLAUDE_CODE_SESSION_ID`（自动加前缀 `claude:`）
 3. 环境变量 `ANTIGRAVITY_CONVERSATION_ID`（自动加前缀 `agy:`）
-4. 进程祖先链匹配（`tcas` 上报各级父进程的 PID 与启动时间，若命中已登记的会话进程，即便环境变量被清空仍识别为该会话）
-5. 以上均未命中，则视为**用户（`user`）**
+4. 环境变量 `CODEX_SESSION_ID`（优先于 `CODEX_THREAD_ID`，自动加前缀 `codex:`，保证 Codex 子 Agent 命令归属父会话）
+5. 环境变量 `CODEX_THREAD_ID`（自动加前缀 `codex:`）
+6. 进程祖先链匹配（`tcas` 上报各级父进程的 PID 与启动时间，若命中已登记的会话进程，即便环境变量被清空仍识别为该会话）
+7. 以上均未命中，则视为**用户（`user`）**
 
 权限划分：
 - **所有人可用（只读/诊断）**：`status`、`workspace list`、`session list`、`lease list`、`lease who`、`exempt list`、`log`、`stats`、`git-hooks status`、`daemon status`、`doctor`、`whoami`、`plugin path`。
@@ -170,16 +172,16 @@ tcas stats --since 7d --repo api
 
 | 命令与参数 | 权限 | 说明 |
 |---|---|---|
-| `tcas plugin install <claude\|agy>` | 仅用户 | 生成插件文件到 `~/.tcas/plugins/` 并调用对应 Harness CLI 注册、更新及启用插件 |
-| `tcas plugin uninstall <claude\|agy\|all>` | 仅用户 | 卸载对应（或全部）Harness 插件与本地 marketplace，并在 CLI 缺失时兜底清理残留目录与 JSON 配置条目 |
-| `tcas plugin path <claude\|agy>` | 所有人 | 生成（如需要）并打印对应 Harness 插件目录路径，便于配合 `claude --plugin-dir` 调试 |
+| `tcas plugin install <claude\|agy\|codex>` | 仅用户 | 生成插件文件到 `~/.tcas/plugins/` 并调用对应 Harness CLI 注册、更新、启用插件及持久化信任态 |
+| `tcas plugin uninstall <claude\|agy\|codex\|all>` | 仅用户 | 卸载对应（或全部）Harness 插件与本地 marketplace，并在 CLI 缺失时兜底无损清理残留目录与配置条目 |
+| `tcas plugin path <claude\|agy\|codex>` | 所有人 | 生成（如需要）并打印对应 Harness 插件目录路径，便于调试 |
 | `tcas git-hooks install [repo]` | 仅用户 | 为指定仓库（省略时为当前仓库，或当前 workspace 全部仓库）添加 `include.path` 启用配置式 Git hooks |
 | `tcas git-hooks remove [repo]` | 仅用户 | 仅移除 TCAS 写入的 `include.path` 行，不影响仓库原有配置和钩子 |
 | `tcas git-hooks status [repo]` | 所有人 | 检查本机 Git 是否支持配置式钩子，以及目标仓库是否已安装 TCAS Git hooks |
 | `tcas daemon start` | 所有人 | 在后台启动 `tcasd`（若已运行则报告 PID） |
 | `tcas daemon stop` | 仅用户 | 停止运行中的 `tcasd`（未运行时返回退出码 `0`） |
 | `tcas daemon status` | 所有人 | 显示 `tcasd` 版本、PID、运行时长、home 路径、workspace 数、活跃会话数与等待数（未运行时退出码为 `1`） |
-| `tcas doctor` | 所有人 | 全面检查安装、守护进程、当前 workspace、Git、Claude Code / AGY 插件与豁免配置（**绝不自动启动 `tcasd`**） |
+| `tcas doctor` | 所有人 | 全面检查安装、守护进程、当前 workspace、Git、Claude Code / AGY / Codex 插件与豁免配置（**绝不自动启动 `tcasd`**） |
 | `tcas whoami` | 所有人 | 显示 `tcasd` 识别出的当前调用者身份（`user (no session)` 或 `session <id>`），用于排查身份识别问题 |
 
 > **内部隐藏命令**：`tcas hook <harness>`、`tcas git-hook <name> [args...]` 与 `tcas daemon run` 为插件钩子、Git 钩子和守护进程拉起流程内部调用，日常无需手动执行。
@@ -201,7 +203,7 @@ TCAS 在没有任何配置文件时即可凭默认值正常工作。所有配置
 | `[daemon] liveness_interval_secs` | 整数（秒） | `15` | 后台会话进程存活检查、停滞状态同步与过期数据清理的时间间隔（最小生效值为 `1`） |
 | `[daemon] event_retention_days` | 整数（天） | `30` | SQLite 中 `event` 事件日志的保留天数；设为 `0` 表示不自动清理旧事件 |
 | `[defaults] mode` | 字符串 | `"auto"` | 新建 workspace 未单独指定模式时的默认模式（`"auto"` 或 `"strict"`） |
-| `[exempt] builtin` | 布尔值 | `true` | 是否启用内置豁免列表（`/tmp`、`/var/tmp`、`$TMPDIR`、Linux `/dev/shm`、`~/.tcas`、`$ATC_HOME`、`~/.atc`、`~/.claude`、`~/.gemini`、`~/.codex`） |
+| `[exempt] builtin` | 布尔值 | `true` | 是否启用内置豁免列表（`/tmp`、`/var/tmp`、`$TMPDIR`、Linux `/dev/shm`、`~/.tcas`、`$ATC_HOME`、`~/.atc`、`~/.claude`、`~/.gemini`、`~/.codex`、`$CODEX_HOME`） |
 | `[exempt] paths` | 字符串数组 | `[]` | 额外全局豁免目录列表，必须为绝对路径或以 `~` 开头（例如 `["~/scratch", "/opt/generated"]`） |
 | `[agents] workspace_open` | 布尔值 | `true` | 是否允许 Agent 会话自行执行 `tcas workspace open` 和 `tcas workspace add` |
 | `[agents] open_max_checkouts` | 整数 | `8` | Agent 打开或添加一个目录时（含 Harness 自动并入目录），该目录下允许包含的最大 checkout 数量 |
@@ -330,4 +332,6 @@ max_timeout_secs = 7200
 | `TCAS_BIN` | 插件转发脚本 `bin/tcas` 优先查找的 `tcas` 可执行文件路径（查找顺序：`$TCAS_BIN` -> `$TCAS_HOME/bin/tcas` -> 安装插件时写入的构建路径 -> `PATH`） |
 | `CLAUDE_CODE_SESSION_ID` | Claude Code 注入的会话 ID，作为 `TCAS_SESSION` 的后备来源（自动加前缀 `claude:`） |
 | `ANTIGRAVITY_CONVERSATION_ID` | Antigravity CLI（AGY）在 `run_command` 中注入的会话 ID，作为 `TCAS_SESSION` 的后备来源（自动加前缀 `agy:`） |
+| `CODEX_SESSION_ID` / `CODEX_THREAD_ID` | OpenAI Codex CLI 在 Shell 与 Git 钩子中注入的会话环境变量（优先取 `CODEX_SESSION_ID`，自动加前缀 `codex:`） |
+| `CODEX_HOME` | 覆盖 Codex 默认配置目录 `~/.codex`；`tcas plugin install/uninstall codex`、`tcas doctor`、`tcas hook codex` 及内置豁免列表均自动尊重该变量 |
 | `ATC_HOME` / `TMPDIR` | 当 `[exempt] builtin = true` 时，自动加入内置豁免目录列表 |

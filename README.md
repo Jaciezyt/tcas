@@ -4,7 +4,7 @@
 
 [中文](README.zh-CN.md) | [User Guide (Chinese)](docs/guide/README.md)
 
-Run several Claude Code or Antigravity CLI (AGY) sessions in the same repository and sooner or later two of them edit the same file, or one runs `git add -A`, `git stash` or `git checkout .` over the other's half-finished work. TCAS stops that. It gives every file **one writer at a time**: a session that tries to change a file another session is working on is refused on the spot, told who holds it and why, and can wait for it in the background while it gets on with something else.
+Run several Claude Code, Antigravity CLI (AGY), or OpenAI Codex CLI sessions in the same repository and sooner or later two of them edit the same file, or one runs `git add -A`, `git stash` or `git checkout .` over the other's half-finished work. TCAS stops that. It gives every file **one writer at a time**: a session that tries to change a file another session is working on is refused on the spot, told who holds it and why, and can wait for it in the background (or continue unrelated work) while the holder finishes.
 
 ```text
 tcas: src/auth/session.ts is leased by another session (claude:7958…, since 14:02).
@@ -25,7 +25,7 @@ To wait for it, run this as a background command (Bash tool, run_in_background):
 - **Shell commands are covered too.** A command guard refuses `git add -A`, `git commit -a`, `git stash`, `git reset --hard`, branch switches and the like while others hold leases in that checkout (it reads through `cd`, `bash -c`, `env`, aliases and more). Git hooks catch the same operations however they were started, and each Bash/`run_command` call is reconciled afterwards to see which files it changed.
 - **Commits that take only your files.** `tcas commit` commits only the files this session changed (`git commit --only`), one commit per checkout, leaving other sessions' staged files alone. Committing releases clean implicit and waited file leases.
 - **Leases let go on their own.** A lease on a clean file gives way to the next session that asks; explicit leases yield after 30 minutes unused, or once their holder has committed and ended its turn. A file with uncommitted changes never changes hands by itself.
-- **Works with how you already work.** One checkout or several, repositories nested inside a folder, worktrees, submodules, sibling directories in one workspace, plus extra directories attached by the harness (`--add-dir`, `/add-dir`, `.claude/settings*.json` `permissions.additionalDirectories`, or AGY `workspacePaths`) are automatically added to an open workspace. Git-ignored files, temporary directories, `~/.tcas`, `~/.atc` (`$ATC_HOME`) and the harnesses' own directories (`~/.claude`, `~/.gemini`, `~/.codex`) are exempt by default.
+- **Works with how you already work.** One checkout or several, repositories nested inside a folder, worktrees, submodules, sibling directories in one workspace, plus extra directories attached by the harness (`--add-dir`, `/add-dir`, `.claude/settings*.json` `permissions.additionalDirectories`, or AGY `workspacePaths`) are automatically added to an open workspace. Git-ignored files, temporary directories, `~/.tcas`, `~/.atc` (`$ATC_HOME`) and the harnesses' own directories (`~/.claude`, `~/.gemini`, `~/.codex`, `$CODEX_HOME`) are exempt by default.
 - **Measurable.** Every lease change is an event; `tcas stats` reports contention, waits, overreach and how often agents claimed files before editing them.
 
 ## Harness Support
@@ -34,7 +34,7 @@ To wait for it, run this as a background command (Bash tool, run_in_background):
 |---|---|---|
 | **Claude Code** | Built-in plugin (`tcas plugin install claude`) | Claude Code `>= 2.1.295` (tested `2.1.327 - 2.1.331`) |
 | **Antigravity CLI (AGY)** | Built-in plugin (`tcas plugin install agy`) | `agy >= 1.5.16` (tested `1.5.16`), `tcas` on `PATH` |
-| **Codex** | Planned (no built-in plugin yet) | Not yet supported by `tcas plugin install` |
+| **OpenAI Codex CLI** | Built-in plugin (`tcas plugin install codex`) | `codex >= 0.166.0` (tested `0.166.0`), `tcas` on `PATH` |
 
 TCAS also integrates cleanly with [ATC](https://github.com/Jaciezyt/atc) in `shared` checkout mode, where `atcd` pre-acquires per-task leases using deterministic `TCAS_SESSION` IDs and lands each task with `tcas commit`.
 
@@ -42,7 +42,7 @@ TCAS also integrates cleanly with [ATC](https://github.com/Jaciezyt/atc) in `sha
 
 ### Prebuilt release (macOS & Linux)
 
-Install `tcas` and `tcasd` into `~/.local/bin` (verifies SHA-256 checksums, stops any running `tcasd`, installs plugins for detected `claude` / `agy` CLIs, checks `PATH`, and runs `tcas doctor`):
+Install `tcas` and `tcasd` into `~/.local/bin` (verifies SHA-256 checksums, stops any running `tcasd`, installs plugins for detected `claude` / `agy` / `codex` CLIs, checks `PATH`, and runs `tcas doctor`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Jaciezyt/tcas/main/scripts/install.sh | sh
@@ -73,24 +73,26 @@ cargo install --path crates/tcas     # installs tcas and tcasd into ~/.cargo/bin
 
 ### Harness plugins
 
-Add or remove the plugin for the harnesses you use (`claude` or `agy` on `PATH` for install; `uninstall` falls back to safe directory and JSON cleanup even when the harness CLI is absent):
+Add or remove the plugin for the harnesses you use (`claude`, `agy`, or `codex` on `PATH` for install; `uninstall` falls back to safe directory and config cleanup even when the harness CLI is absent):
 
 ```sh
 tcas plugin install claude
 tcas plugin install agy
+tcas plugin install codex
 tcas doctor                          # checks the daemon, plugins, git hooks and configuration
 
 # Remove one or all harness plugins
 tcas plugin uninstall claude
 tcas plugin uninstall agy
+tcas plugin uninstall codex
 tcas plugin uninstall all
 ```
 
-Restart running sessions so they load (or unload) the plugin. The plugin holds only hook configuration, a small forwarding script (`bin/tcas`) that invokes your installed `tcas`, and usage notes (`skills/tcas/SKILL.md`) for the agent; upgrading `tcas` does not require reinstalling the plugin (stop the old daemon with `tcas daemon stop` after upgrading). For AGY, make sure `tcas` itself is on your `PATH` (AGY's `run_command` does not add plugin `bin/` directories to `PATH`).
+Restart running sessions so they load (or unload) the plugin. The plugin holds only hook configuration, a small forwarding script (`bin/tcas`) that invokes your installed `tcas`, and usage notes (`skills/tcas/SKILL.md`) for the agent; upgrading `tcas` does not require reinstalling the plugin unless `tcas` moved to a new path and is not on `PATH` (stop the old daemon with `tcas daemon stop` after upgrading). For AGY and Codex, make sure `tcas` itself is on your `PATH` (neither AGY's `run_command` nor Codex's shell tool adds plugin `bin/` directories to `PATH`).
 
 ### Uninstall
 
-To completely remove TCAS—cleaning TCAS git hooks across all registered repositories first, uninstalling Claude Code and AGY plugins/caches/config entries, stopping `tcasd`, deleting `~/.tcas` (`$TCAS_HOME`), and removing installed `tcas` / `tcasd` binaries:
+To completely remove TCAS—cleaning TCAS git hooks across all registered repositories first, uninstalling Claude Code, AGY, and Codex plugins/caches/config entries, stopping `tcasd`, deleting `~/.tcas` (`$TCAS_HOME`), and removing installed `tcas` / `tcasd` binaries:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Jaciezyt/tcas/main/scripts/uninstall.sh | sh -s -- --yes
@@ -157,13 +159,13 @@ Your own edits are not restricted. Your commits, rebases and stashes are checked
 | `tcas exempt list` | anyone | Directories TCAS never manages, and why |
 | `tcas exempt add` / `remove <dir>` | user | Change the global exempt list |
 | `tcas git-hooks install\|remove\|status [repo]` | user (`status`: anyone) | Manage TCAS's config-based git hooks per checkout |
-| `tcas plugin install <claude\|agy>` / `uninstall <claude\|agy\|all>` / `path <claude\|agy>` | user (`path`: anyone) | Install or uninstall plugins, or print plugin directory path |
+| `tcas plugin install <claude\|agy\|codex>` / `uninstall <claude\|agy\|codex\|all>` / `path <claude\|agy\|codex>` | user (`path`: anyone) | Install or uninstall plugins, or print plugin directory path |
 | `tcas daemon start\|stop\|status` | user (`start`/`status`: anyone) | Control `tcasd` (it starts by itself when needed) |
 | `tcas doctor` / `tcas whoami` | anyone | Check installation health; show caller identity (`user` or session ID) |
 
 Every command takes `--json`. Exit codes: `0` success, `1` error (or `daemon status` when not running), `3` lease denied, `4` wait timed out, `5` deadlock, `6` user-only command.
 
-TCAS tells an agent what it may do. Commands that only add protection or only read are open to agents (and hooks approve the safe ones automatically); commands that could be used to get around another session's lease are the user's alone. A session is recognized by its environment (`TCAS_SESSION`, `CLAUDE_CODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`) and by its ancestor processes, so clearing environment variables does not make an agent the user.
+TCAS tells an agent what it may do. Commands that only add protection or only read are open to agents (and hooks approve the safe ones automatically); commands that could be used to get around another session's lease are the user's alone. A session is recognized by its environment (`TCAS_SESSION`, `CLAUDE_CODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `CODEX_SESSION_ID`, `CODEX_THREAD_ID`) and by its ancestor processes, so clearing environment variables does not make an agent the user.
 
 ## How it works
 
@@ -226,10 +228,10 @@ See [`docs/v1/leases.md`](docs/v1/leases.md), section 9, for the complete list.
 | Document | Contents |
 |---|---|
 | [docs/guide/README.md](docs/guide/README.md) | User guide overview and reading paths |
-| [docs/guide/getting-started.md](docs/guide/getting-started.md) | Building from source, Claude Code & AGY plugin setup, opening your first workspace, multi-agent walkthrough |
+| [docs/guide/getting-started.md](docs/guide/getting-started.md) | Building from source, Claude Code, AGY & Codex plugin setup, opening your first workspace, multi-agent walkthrough |
 | [docs/guide/concepts-and-workflow.md](docs/guide/concepts-and-workflow.md) | `auto` vs `strict` mode, file/directory leases, `acquire`/`wait`/`release`/`grant`/`transfer`, briefs, `exempt`/`unmanaged`, `tcas commit` |
 | [docs/guide/cli-and-config.md](docs/guide/cli-and-config.md) | Full CLI reference, `--json` & exit codes (`0/1/3/4/5/6`), `config.toml` & `.tcas.toml` reference, templates, environment variables |
-| [docs/guide/integrations-and-troubleshooting.md](docs/guide/integrations-and-troubleshooting.md) | Claude Code & AGY hook mechanics, Codex status, ATC integration, Bash guard & git hooks, `tcas doctor`, troubleshooting checklist |
+| [docs/guide/integrations-and-troubleshooting.md](docs/guide/integrations-and-troubleshooting.md) | Claude Code, AGY & Codex hook mechanics, ATC integration, Bash guard & git hooks, `tcas doctor`, troubleshooting checklist |
 
 ### Design & Specification (Chinese)
 
@@ -241,7 +243,7 @@ See [`docs/v1/leases.md`](docs/v1/leases.md), section 9, for the complete list.
 | [docs/v1/daemon-and-cli.md](docs/v1/daemon-and-cli.md) | The daemon, storage, protocol, every command, configuration |
 | [docs/v1/walkthrough.md](docs/v1/walkthrough.md) | Three sessions and the user working in parallel, step by step |
 | [docs/v1/plan.md](docs/v1/plan.md) | Milestones, acceptance cases, risks |
-| [tests/probe/RESULTS.md](tests/probe/RESULTS.md) | Measured Claude Code and AGY hook behavior |
+| [tests/probe/RESULTS.md](tests/probe/RESULTS.md) | Measured Claude Code, AGY, and Codex hook behavior |
 
 ## Development
 
@@ -251,15 +253,15 @@ cargo test --workspace      # unit, property and end-to-end tests
 cargo clippy --workspace --all-targets
 ```
 
-The end-to-end tests start real `tcasd` processes over Unix sockets in temporary git repositories; they fail inside sandboxes that block local sockets. Harness probes, which run real Claude Code and AGY sessions, are in `tests/probe/` (`tests/probe/run.sh`).
+The end-to-end tests start real `tcasd` processes over Unix sockets in temporary git repositories; they fail inside sandboxes that block local sockets. Harness probes, which run real Claude Code, AGY, and Codex sessions, are in `tests/probe/` (`tests/probe/run.sh`).
 
 | Directory | Contents |
 |---|---|
-| `crates/tcas-core` | Pure logic, no I/O: paths, lease decisions, the wait graph, shell parsing and the command guard rules, protocol types |
+| `crates/tcas-core` | Pure logic, no I/O: paths, `apply_patch` parsing, lease decisions, the wait graph, shell parsing and the command guard rules, protocol types |
 | `crates/tcas-sys` | Operating-system access: clock, processes, file system, the `~/.tcas` home |
 | `crates/tcasd` | The daemon: storage, request handlers, git queries, reconciliation, git hooks |
 | `crates/tcas` | The command line and both program entry points; end-to-end tests in `tests/` |
-| `plugins/` | The Claude Code and AGY plugins |
+| `plugins/` | The Claude Code, AGY, and Codex plugins |
 | `scripts/` | Standalone `install.sh`, `uninstall.sh`, and multi-arch `package-release.sh` |
 | `tests/probe/` | Probe plugins and scripts that measure harness behavior |
 

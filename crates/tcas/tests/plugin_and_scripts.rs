@@ -36,7 +36,7 @@ fn plugin_uninstall_refused_for_sessions_and_ancestor_chain() {
     let uhome = setup_fake_home(&t);
 
     // 1. Explicit TCAS_SESSION env -> exit code 6 without starting tcasd.
-    for target in ["claude", "agy", "all"] {
+    for target in ["claude", "agy", "codex", "all"] {
         let r = t
             .cmd(Some("claude:aaaa1111"), &["plugin", "uninstall", target])
             .env("HOME", &uhome)
@@ -48,18 +48,24 @@ fn plugin_uninstall_refused_for_sessions_and_ancestor_chain() {
     }
     assert!(t.pid().is_none(), "plugin uninstall must not start tcasd");
 
-    // 2. JSON mode via ANTIGRAVITY_CONVERSATION_ID -> exit code 6 + user_only JSON error.
-    let rj = t
-        .cmd(None, &["--json", "plugin", "uninstall", "all"])
-        .env("HOME", &uhome)
-        .env("ANTIGRAVITY_CONVERSATION_ID", "conv-9999")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(rj.status.code(), Some(6));
-    let j: Value = serde_json::from_slice(&rj.stdout).unwrap();
-    assert_eq!(j["ok"], false);
-    assert_eq!(j["error"]["code"], "user_only");
+    // 2. JSON mode via ANTIGRAVITY_CONVERSATION_ID and CODEX_SESSION_ID -> exit code 6 + user_only JSON error.
+    for (env_k, env_v, target) in [
+        ("ANTIGRAVITY_CONVERSATION_ID", "conv-9999", "all"),
+        ("CODEX_SESSION_ID", "codex-sess-1", "codex"),
+        ("CODEX_THREAD_ID", "codex-thr-1", "all"),
+    ] {
+        let rj = t
+            .cmd(None, &["--json", "plugin", "uninstall", target])
+            .env("HOME", &uhome)
+            .env(env_k, env_v)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(rj.status.code(), Some(6), "{env_k}");
+        let j: Value = serde_json::from_slice(&rj.stdout).unwrap();
+        assert_eq!(j["ok"], false);
+        assert_eq!(j["error"]["code"], "user_only");
+    }
 
     // 3. Ancestor-chain detection when session strips env vars while tcasd is running.
     let app = t.repo("app", &[("a.txt", "a\n")]);
@@ -72,7 +78,14 @@ fn plugin_uninstall_refused_for_sessions_and_ancestor_chain() {
         prog: TCAS,
         args: &["--json", "plugin", "uninstall", "claude"],
         env_set: &[("TCAS_HOME", t.home.to_str().unwrap()), ("HOME", uhome.to_str().unwrap())],
-        env_unset: &["TCAS_SESSION", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_AGENT"],
+        env_unset: &[
+            "TCAS_SESSION",
+            "CLAUDE_CODE_SESSION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_AGENT",
+            "CODEX_SESSION_ID",
+            "CODEX_THREAD_ID",
+        ],
         stdin_bytes: b"",
     });
     assert_eq!(stripped.code, 6, "{}\n{}", stripped.out, stripped.err);
@@ -80,7 +93,7 @@ fn plugin_uninstall_refused_for_sessions_and_ancestor_chain() {
 
     // 4. Unknown harness -> exit code 1 (bad_request).
     let bad = t
-        .cmd(None, &["--json", "plugin", "uninstall", "codex"])
+        .cmd(None, &["--json", "plugin", "uninstall", "unknown-harness"])
         .env("HOME", &uhome)
         .output()
         .unwrap();
@@ -97,6 +110,7 @@ fn plugin_uninstall_with_clis_and_without_clis_fallback() {
     std::fs::create_dir_all(&mockbin).unwrap();
     let claude_calls = t.root.join("claude_calls.log");
     let agy_calls = t.root.join("agy_calls.log");
+    let codex_calls = t.root.join("codex_calls.log");
 
     write_exec(
         &mockbin.join("claude"),
@@ -112,12 +126,21 @@ fn plugin_uninstall_with_clis_and_without_clis_fallback() {
             agy_calls.display()
         ),
     );
+    write_exec(
+        &mockbin.join("codex"),
+        &format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 0\n",
+            codex_calls.display()
+        ),
+    );
 
-    // Seed plugin dirs + residual caches + JSON entries alongside unrelated plugins.
+    // Seed plugin dirs + residual caches + JSON/TOML entries alongside unrelated plugins.
     t.cmd(None, &["plugin", "path", "claude"]).env("HOME", &uhome).output().unwrap();
     t.cmd(None, &["plugin", "path", "agy"]).env("HOME", &uhome).output().unwrap();
+    t.cmd(None, &["plugin", "path", "codex"]).env("HOME", &uhome).output().unwrap();
     std::fs::create_dir_all(t.home.join("plugins/.claude-plugin")).unwrap();
     std::fs::write(t.home.join("plugins/.claude-plugin/marketplace.json"), "{}\n").unwrap();
+    std::fs::create_dir_all(t.home.join("plugins/codex-marketplace")).unwrap();
 
     let claude_dir = uhome.join(".claude");
     std::fs::create_dir_all(claude_dir.join("plugins/cache/tcas/0.1.0")).unwrap();
@@ -172,6 +195,20 @@ fn plugin_uninstall_with_clis_and_without_clis_fallback() {
     )
     .unwrap();
 
+    let codex_dir = uhome.join(".codex");
+    std::fs::create_dir_all(codex_dir.join("plugins/cache/tcas/tcas/0.1.0/.codex-plugin")).unwrap();
+    std::fs::write(
+        codex_dir.join("plugins/cache/tcas/tcas/0.1.0/.codex-plugin/plugin.json"),
+        r#"{"name":"tcas","version":"0.1.0"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(codex_dir.join("plugins/cache/keep-codex/1.0.0")).unwrap();
+    std::fs::write(
+        codex_dir.join("config.toml"),
+        "model = \"gpt-6.1-sol\"\n\n[marketplaces.tcas]\nsource_type = \"local\"\nsource = \"/tmp/tcas\"\n\n[marketplaces.keep]\nsource_type = \"local\"\nsource = \"/tmp/keep\"\n\n[plugins.\"tcas@tcas\"]\nenabled = true\n\n[plugins.\"keep@keep\"]\nenabled = true\n\n[hooks.state.\"tcas@tcas:hooks/hooks.json:pre_tool_use:0:0\"]\nenabled = true\ntrusted_hash = \"sha256:a\"\ntrusted_content_hash = \"sha256:b\"\n\n[hooks.state.\"keep@keep:hooks/hooks.json:stop:0:0\"]\nenabled = true\ntrusted_hash = \"sha256:c\"\n",
+    )
+    .unwrap();
+
     // Case A: Uninstall `all` with mock CLIs on PATH (mock CLIs do NOT delete files, so fallback also runs).
     let out_all = t
         .cmd(None, &["--json", "plugin", "uninstall", "all"])
@@ -189,23 +226,33 @@ fn plugin_uninstall_with_clis_and_without_clis_fallback() {
     assert_eq!(j_all["results"][1]["harness"], "agy");
     assert_eq!(j_all["results"][1]["action"], "uninstalled");
     assert_eq!(j_all["results"][1]["cli_available"], true);
+    assert_eq!(j_all["results"][2]["harness"], "codex");
+    assert_eq!(j_all["results"][2]["action"], "uninstalled");
+    assert_eq!(j_all["results"][2]["cli_available"], true);
 
     let c_calls = std::fs::read_to_string(&claude_calls).unwrap();
     assert!(c_calls.contains("plugin uninstall tcas@tcas"), "{c_calls}");
     assert!(c_calls.contains("plugin marketplace remove tcas"), "{c_calls}");
     let a_calls = std::fs::read_to_string(&agy_calls).unwrap();
     assert!(a_calls.contains("plugin uninstall tcas"), "{a_calls}");
+    let cx_calls = std::fs::read_to_string(&codex_calls).unwrap();
+    assert!(cx_calls.contains("plugin remove tcas@tcas --json"), "{cx_calls}");
+    assert!(cx_calls.contains("plugin marketplace remove tcas --json"), "{cx_calls}");
 
     assert!(!t.home.join("plugins/claude").exists());
     assert!(!t.home.join("plugins/.claude-plugin").exists());
     assert!(!t.home.join("plugins/tcas").exists());
+    assert!(!t.home.join("plugins/codex").exists());
+    assert!(!t.home.join("plugins/codex-marketplace").exists());
     assert!(!claude_dir.join("plugins/cache/tcas").exists());
     assert!(!claude_dir.join("plugins/marketplaces/tcas").exists());
     assert!(claude_dir.join("plugins/cache/keepme/1.0.0").is_dir());
     assert!(!gemini_cfg.join("plugins/tcas").exists());
     assert!(gemini_cfg.join("plugins/other-plugin").is_dir());
+    assert!(!codex_dir.join("plugins/cache/tcas").exists());
+    assert!(codex_dir.join("plugins/cache/keep-codex/1.0.0").is_dir());
 
-    // Case B: Re-seed residual state and run with NO `claude` or `agy` on PATH at all.
+    // Case B: Re-seed residual state and run with NO `claude`, `agy`, or `codex` on PATH at all.
     let empty_bin = t.root.join("emptybin");
     std::fs::create_dir_all(&empty_bin).unwrap();
     std::fs::create_dir_all(claude_dir.join("plugins/cache/tcas")).unwrap();
@@ -221,6 +268,12 @@ fn plugin_uninstall_with_clis_and_without_clis_fallback() {
         r#"{"editor":"vim","plugins":{"tcas":{"enabled":true},"other-plugin":{"enabled":false}}}"#,
     )
     .unwrap();
+    std::fs::create_dir_all(codex_dir.join("plugins/cache/tcas")).unwrap();
+    std::fs::write(
+        codex_dir.join("config.toml"),
+        "model = \"gpt-6.1-sol\"\n\n[plugins.\"tcas@tcas\"]\nenabled = true\n\n[plugins.\"keep@keep\"]\nenabled = true\n",
+    )
+    .unwrap();
 
     let out_no_cli = t
         .cmd(None, &["--json", "plugin", "uninstall", "all"])
@@ -234,6 +287,8 @@ fn plugin_uninstall_with_clis_and_without_clis_fallback() {
     assert_eq!(j_no_cli["results"][0]["action"], "uninstalled");
     assert_eq!(j_no_cli["results"][1]["cli_available"], false);
     assert_eq!(j_no_cli["results"][1]["action"], "uninstalled");
+    assert_eq!(j_no_cli["results"][2]["cli_available"], false);
+    assert_eq!(j_no_cli["results"][2]["action"], "uninstalled");
 
     let settings_after: Value = serde_json::from_str(&std::fs::read_to_string(claude_dir.join("settings.json")).unwrap()).unwrap();
     assert_eq!(settings_after["model"], "opus");
@@ -245,7 +300,12 @@ fn plugin_uninstall_with_clis_and_without_clis_fallback() {
     assert!(agy_cfg_after["plugins"].get("tcas").is_none());
     assert_eq!(agy_cfg_after["plugins"]["other-plugin"]["enabled"], false);
 
-    // Doctor confirms both plugins are completely uninstalled.
+    let codex_cfg_after = std::fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert!(codex_cfg_after.contains("model = \"gpt-6.1-sol\""), "{codex_cfg_after}");
+    assert!(codex_cfg_after.contains("keep@keep"), "{codex_cfg_after}");
+    assert!(!codex_cfg_after.contains("tcas@tcas"), "{codex_cfg_after}");
+
+    // Doctor confirms all three plugins are completely uninstalled.
     let doc = t.cmd(None, &["--json", "doctor"]).env("HOME", &uhome).output().unwrap();
     assert!(doc.status.success());
     let dj: Value = serde_json::from_slice(&doc.stdout).unwrap();
@@ -254,6 +314,191 @@ fn plugin_uninstall_with_clis_and_without_clis_fallback() {
     assert_eq!(dj["claude"]["plugin_enabled"], false);
     assert_eq!(dj["agy"]["plugin_installed"], false);
     assert_eq!(dj["agy"]["plugin_enabled"], false);
+    assert_eq!(dj["codex"]["plugin_installed"], false);
+    assert_eq!(dj["codex"]["marketplace_installed"], false);
+    assert_eq!(dj["codex"]["plugin_enabled"], false);
+}
+
+#[test]
+fn codex_plugin_install_and_uninstall_idempotent_under_isolated_codex_home() {
+    let t = T::new();
+    let uhome = setup_fake_home(&t);
+    let custom_codex_home = t.root.join("custom_codex_home");
+    std::fs::create_dir_all(&custom_codex_home).unwrap();
+
+    // Ensure `uhome/.codex` stays non-existent so we prove `CODEX_HOME` override is honored!
+    assert!(!uhome.join(".codex").exists());
+
+    std::fs::write(
+        custom_codex_home.join("config.toml"),
+        "# user comments stay intact\nmodel = \"gpt-6.1-sol\"\n\n[marketplaces.keepmkt]\nsource_type = \"local\"\nsource = \"/opt/keepmkt\"\n\n[plugins.\"keep@keepmkt\"]\nenabled = true\n\n[hooks.state.\"keep@keepmkt:hooks/hooks.json:stop:0:0\"]\nenabled = true\ntrusted_hash = \"sha256:keep_th\"\ntrusted_content_hash = \"sha256:keep_tch\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        custom_codex_home.join("hooks.json"),
+        serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "Stop": [{ "hooks": [{ "type": "command", "command": "exec /usr/local/bin/user-stop-hook", "timeout": 5 }] }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mockbin = t.root.join("mockbin_codex_idem");
+    std::fs::create_dir_all(&mockbin).unwrap();
+    let mkt_state = t.root.join("idem_codex_mkt.txt");
+    write_exec(
+        &mockbin.join("codex"),
+        &format!(
+            r#"#!/bin/sh
+ch="${{CODEX_HOME:-$HOME/.codex}}"
+case "$1" in
+  "--version") echo "codex-cli 0.166.0" ;;
+  "plugin")
+    case "$2" in
+      "marketplace")
+        case "$3" in
+          "list")
+            if [ -f "{mkt_state}" ]; then
+              printf '{{"marketplaces":[{{"name":"tcas","root":"%s"}}]}}\n' "$(cat "{mkt_state}")"
+            else
+              printf '{{"marketplaces":[]}}\n'
+            fi
+            ;;
+          "add")
+            printf '%s' "$4" > "{mkt_state}"
+            printf '{{"marketplaceName":"tcas","installedRoot":"%s","alreadyAdded":false}}\n' "$4"
+            ;;
+          "remove")
+            rm -f "{mkt_state}"
+            printf '{{"marketplaceName":"tcas","installedRoot":null}}\n'
+            ;;
+        esac
+        ;;
+      "add")
+        r=$(cat "{mkt_state}")
+        inst="$ch/plugins/cache/tcas/tcas/0.1.0"
+        rm -rf "$inst"
+        mkdir -p "$inst"
+        cp -R "$r/plugins/tcas/." "$inst/"
+        chmod 0755 "$inst/bin/tcas"
+        printf '{{"pluginId":"tcas@tcas","name":"tcas","marketplaceName":"tcas","version":"0.1.0","installedPath":"%s"}}\n' "$inst"
+        ;;
+      "remove")
+        rm -rf "$ch/plugins/cache/tcas"
+        printf '{{"pluginId":"tcas@tcas","name":"tcas","marketplaceName":"tcas"}}\n'
+        ;;
+    esac
+    ;;
+  "app-server")
+    exec python3 -c '
+import json, os, re, sys
+ch = sys.argv[1]
+with open(os.path.join(ch, "plugins/cache/tcas/tcas/0.1.0/hooks/hooks.json"), encoding="utf-8") as f:
+    hj = json.load(f)
+def snake(s):
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", s).lower()
+hooks = [
+    {{
+        "key": f"tcas@tcas:hooks/hooks.json:{{snake(ev)}}:{{mi}}:{{hi}}",
+        "pluginId": "tcas@tcas",
+        "currentHash": f"sha256:h_{{snake(ev)}}_{{mi}}_{{hi}}/sha256:c_bin",
+        "trustStatus": "untrusted",
+    }}
+    for ev, groups in hj.get("hooks", {{}}).items()
+    for mi, g in enumerate(groups)
+    for hi, _ in enumerate(g.get("hooks", []))
+]
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    if msg.get("id") == 2:
+        print(json.dumps({{"jsonrpc": "2.0", "id": 2, "result": {{"data": [{{"hooks": hooks}}]}}}}), flush=True)
+        break
+' "$ch"
+    ;;
+esac
+exit 0
+"#,
+            mkt_state = mkt_state.display(),
+        ),
+    );
+    let path_env = format!("{}:{}", mockbin.display(), path_with_tcas());
+
+    // 1st install -> "installed"
+    let ins1 = t
+        .cmd(None, &["--json", "plugin", "install", "codex"])
+        .env("HOME", &uhome)
+        .env("CODEX_HOME", &custom_codex_home)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert!(ins1.status.success(), "{}", String::from_utf8_lossy(&ins1.stderr));
+    let j_ins1: Value = serde_json::from_slice(&ins1.stdout).unwrap();
+    assert_eq!(j_ins1["action"], "installed");
+    assert_eq!(j_ins1["hooks_trusted"], true);
+    assert!(!uhome.join(".codex").exists(), "must never touch ~/.codex when CODEX_HOME is set");
+
+    let cfg_after_ins1 = std::fs::read_to_string(custom_codex_home.join("config.toml")).unwrap();
+
+    // 2nd install -> "updated", config.toml identical (idempotent)
+    let ins2 = t
+        .cmd(None, &["--json", "plugin", "install", "codex"])
+        .env("HOME", &uhome)
+        .env("CODEX_HOME", &custom_codex_home)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert!(ins2.status.success());
+    let j_ins2: Value = serde_json::from_slice(&ins2.stdout).unwrap();
+    assert_eq!(j_ins2["action"], "updated");
+    let cfg_after_ins2 = std::fs::read_to_string(custom_codex_home.join("config.toml")).unwrap();
+    assert_eq!(cfg_after_ins1, cfg_after_ins2);
+
+    // 1st uninstall -> "uninstalled", user settings/plugins/hooks preserved
+    let un1 = t
+        .cmd(None, &["--json", "plugin", "uninstall", "codex"])
+        .env("HOME", &uhome)
+        .env("CODEX_HOME", &custom_codex_home)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert!(un1.status.success());
+    let j_un1: Value = serde_json::from_slice(&un1.stdout).unwrap();
+    assert_eq!(j_un1["action"], "uninstalled");
+
+    let cfg_after_un1 = std::fs::read_to_string(custom_codex_home.join("config.toml")).unwrap();
+    assert!(cfg_after_un1.contains("# user comments stay intact"));
+    assert!(cfg_after_un1.contains("keep@keepmkt"));
+    assert!(cfg_after_un1.contains("keep@keepmkt:hooks/hooks.json:stop:0:0"));
+    assert!(!cfg_after_un1.contains("tcas@tcas"));
+    let user_hooks_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(custom_codex_home.join("hooks.json")).unwrap()).unwrap();
+    assert!(
+        user_hooks_after["hooks"]["Stop"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("user-stop-hook")
+    );
+
+    // 2nd uninstall -> "not_installed", config.toml unchanged (idempotent)
+    let un2 = t
+        .cmd(None, &["--json", "plugin", "uninstall", "codex"])
+        .env("HOME", &uhome)
+        .env("CODEX_HOME", &custom_codex_home)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert!(un2.status.success());
+    let j_un2: Value = serde_json::from_slice(&un2.stdout).unwrap();
+    assert_eq!(j_un2["action"], "not_installed");
+    assert_eq!(
+        std::fs::read_to_string(custom_codex_home.join("config.toml")).unwrap(),
+        cfg_after_un1
+    );
 }
 
 #[test]
@@ -323,9 +568,24 @@ fn package_install_and_uninstall_scripts_end_to_end_offline() {
     let mock_tools = t.root.join("mocktools");
     std::fs::create_dir_all(&mock_tools).unwrap();
 
-    // Mock `claude` and `agy` so `install.sh --with-plugins` registers both offline.
+    // Active Codex session env vars must block both `install.sh` and `uninstall.sh` with exit 6.
+    for (script, var) in [(&install_sh, "CODEX_SESSION_ID"), (&uninstall_sh, "CODEX_THREAD_ID")] {
+        let blocked = Command::new("/bin/sh")
+            .arg(script)
+            .env("HOME", &uhome)
+            .env("TCAS_HOME", &tcas_home)
+            .env(var, "active-codex-123")
+            .output()
+            .unwrap();
+        assert_eq!(blocked.status.code(), Some(6), "{} with {var}", script.display());
+    }
+
+    // Mock `claude`, `agy`, and `codex` so `install.sh --with-plugins` registers all three offline.
     let claude_log = t.root.join("install_claude.log");
     let agy_log = t.root.join("install_agy.log");
+    let codex_log = t.root.join("install_codex.log");
+    let script_codex_home = uhome.join(".codex");
+    let script_codex_mkt = t.root.join("script_codex_mkt.txt");
     write_exec(
         &mock_tools.join("claude"),
         &format!(
@@ -378,6 +638,92 @@ exit 0
             cfg = agy_cfg.display(),
         ),
     );
+    write_exec(
+        &mock_tools.join("codex"),
+        &format!(
+            r#"#!/bin/sh
+echo "$@" >> "{log}"
+ch="${{CODEX_HOME:-$HOME/.codex}}"
+case "$1" in
+  "--version") echo "codex-cli 0.166.0" ;;
+  "plugin")
+    case "$2" in
+      "marketplace")
+        case "$3" in
+          "list")
+            if [ -f "{mkt}" ]; then
+              printf '{{"marketplaces":[{{"name":"tcas","root":"%s"}}]}}\n' "$(cat "{mkt}")"
+            else
+              printf '{{"marketplaces":[]}}\n'
+            fi
+            ;;
+          "add")
+            printf '%s' "$4" > "{mkt}"
+            printf '{{"marketplaceName":"tcas","installedRoot":"%s","alreadyAdded":false}}\n' "$4"
+            ;;
+          "remove")
+            rm -f "{mkt}"
+            printf '{{"marketplaceName":"tcas","installedRoot":null}}\n'
+            ;;
+        esac
+        ;;
+      "add")
+        r=$(cat "{mkt}")
+        inst="$ch/plugins/cache/tcas/tcas/0.1.0"
+        rm -rf "$inst"
+        mkdir -p "$inst"
+        cp -R "$r/plugins/tcas/." "$inst/"
+        chmod 0755 "$inst/bin/tcas"
+        printf '{{"pluginId":"tcas@tcas","name":"tcas","marketplaceName":"tcas","version":"0.1.0","installedPath":"%s"}}\n' "$inst"
+        ;;
+      "remove")
+        rm -rf "$ch/plugins/cache/tcas"
+        printf '{{"pluginId":"tcas@tcas","name":"tcas","marketplaceName":"tcas"}}\n'
+        ;;
+    esac
+    ;;
+  "app-server")
+    exec python3 -c '
+import json, os, re, sys
+ch = sys.argv[1]
+with open(os.path.join(ch, "plugins/cache/tcas/tcas/0.1.0/hooks/hooks.json"), encoding="utf-8") as f:
+    hj = json.load(f)
+def snake(s):
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", s).lower()
+hooks = [
+    {{
+        "key": f"tcas@tcas:hooks/hooks.json:{{snake(ev)}}:{{mi}}:{{hi}}",
+        "pluginId": "tcas@tcas",
+        "currentHash": f"sha256:h_{{snake(ev)}}_{{mi}}_{{hi}}/sha256:c_bin",
+        "trustStatus": "untrusted",
+    }}
+    for ev, groups in hj.get("hooks", {{}}).items()
+    for mi, g in enumerate(groups)
+    for hi, _ in enumerate(g.get("hooks", []))
+]
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    if msg.get("id") == 2:
+        print(json.dumps({{"jsonrpc": "2.0", "id": 2, "result": {{"data": [{{"hooks": hooks}}]}}}}), flush=True)
+        break
+' "$ch"
+    ;;
+esac
+exit 0
+"#,
+            log = codex_log.display(),
+            mkt = script_codex_mkt.display(),
+        ),
+    );
+    std::fs::create_dir_all(&script_codex_home).unwrap();
+    std::fs::write(
+        script_codex_home.join("config.toml"),
+        "# user codex cfg\nmodel = \"gpt-6.1-sol\"\n\n[plugins.\"keep@keep\"]\nenabled = true\n",
+    )
+    .unwrap();
 
     // 1. Tampered SHA-256 must fail `install.sh` cleanly without installing binaries.
     let bad_release_root = t.root.join("bad_releases");
@@ -389,6 +735,7 @@ exit 0
     let bad_install = Command::new("/bin/sh")
         .arg(&install_sh)
         .env("HOME", &uhome)
+        .env("CODEX_HOME", &script_codex_home)
         .env("TCAS_HOME", &tcas_home)
         .env("TCAS_INSTALL_DIR", &install_dir)
         .env("TCAS_VERSION", "v0.1.0")
@@ -397,6 +744,8 @@ exit 0
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .env_remove("ANTIGRAVITY_AGENT")
+        .env_remove("CODEX_SESSION_ID")
+        .env_remove("CODEX_THREAD_ID")
         .output()
         .unwrap();
     assert!(!bad_install.status.success(), "corrupted archive must be rejected");
@@ -449,6 +798,7 @@ exec "{real_curl}" "$@"
     let good_install = Command::new("/bin/sh")
         .arg(&install_sh)
         .env("HOME", &uhome)
+        .env("CODEX_HOME", &script_codex_home)
         .env("TCAS_HOME", &tcas_home)
         .env("TCAS_INSTALL_DIR", &install_dir)
         .env("TCAS_RELEASE_BASE_URL", format!("file://{}", release_root.display()))
@@ -458,6 +808,8 @@ exec "{real_curl}" "$@"
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .env_remove("ANTIGRAVITY_AGENT")
+        .env_remove("CODEX_SESSION_ID")
+        .env_remove("CODEX_THREAD_ID")
         .output()
         .unwrap();
     let gi_out = String::from_utf8_lossy(&good_install.stdout);
@@ -473,6 +825,13 @@ exec "{real_curl}" "$@"
     assert!(gi_out.contains("Running tcas doctor"), "{gi_out}");
     assert!(std::fs::read_to_string(&claude_log).unwrap().contains("plugin install tcas@tcas"));
     assert!(std::fs::read_to_string(&agy_log).unwrap().contains("plugin install"));
+    assert!(std::fs::read_to_string(&codex_log).unwrap().contains("plugin add tcas@tcas --json"));
+    assert!(script_codex_home.join("plugins/cache/tcas/tcas/0.1.0/bin/tcas").is_file());
+    assert!(
+        std::fs::read_to_string(script_codex_home.join("config.toml"))
+            .unwrap()
+            .contains("tcas@tcas:hooks/hooks.json:pre_tool_use:0:0")
+    );
 
     // 3. Open two workspaces (with git hooks and `.tcas.toml`), start `tcasd`, and place extra
     // binary copies in `~/.cargo/bin` and `~/.atc/bin` to test `uninstall.sh`.
@@ -486,11 +845,14 @@ exec "{real_curl}" "$@"
         let open = Command::new(install_dir.join("tcas"))
             .args(["workspace", "open", rdir.to_str().unwrap()])
             .env("HOME", &uhome)
+            .env("CODEX_HOME", &script_codex_home)
             .env("TCAS_HOME", &tcas_home)
             .env_remove("TCAS_SESSION")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("ANTIGRAVITY_CONVERSATION_ID")
             .env_remove("ANTIGRAVITY_AGENT")
+            .env_remove("CODEX_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
             .output()
             .unwrap();
         assert!(open.status.success(), "{}", String::from_utf8_lossy(&open.stderr));
@@ -546,6 +908,7 @@ exec "{real_curl}" "$@"
         .arg("--yes")
         .stdin(Stdio::null())
         .env("HOME", &uhome)
+        .env("CODEX_HOME", &script_codex_home)
         .env("TCAS_HOME", &tcas_home)
         .env("TCAS_SYSTEM_BIN_DIR", &fake_sys_bin)
         .env("PATH", format!("{}:{}:{base_sys_path}", install_dir.display(), mock_tools.display()))
@@ -553,6 +916,8 @@ exec "{real_curl}" "$@"
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .env_remove("ANTIGRAVITY_AGENT")
+        .env_remove("CODEX_SESSION_ID")
+        .env_remove("CODEX_THREAD_ID")
         .output()
         .unwrap();
     let u_out = String::from_utf8_lossy(&uninst.stdout);
@@ -582,6 +947,11 @@ exec "{real_curl}" "$@"
     assert_eq!(agy_cfg_after["theme"], "solarized");
     assert!(agy_cfg_after["plugins"].get("tcas").is_none());
     assert_eq!(agy_cfg_after["plugins"]["keep"]["enabled"], true);
+    assert!(!script_codex_home.join("plugins/cache/tcas").exists());
+    let codex_cfg_after = std::fs::read_to_string(script_codex_home.join("config.toml")).unwrap();
+    assert!(codex_cfg_after.contains("# user codex cfg"), "{codex_cfg_after}");
+    assert!(codex_cfg_after.contains("keep@keep"), "{codex_cfg_after}");
+    assert!(!codex_cfg_after.contains("tcas@tcas"), "{codex_cfg_after}");
 
     // (3) Daemon stopped.
     assert!(!alive(running_pid));
@@ -623,6 +993,7 @@ exec "{real_curl}" "$@"
         .args(["--yes", "--purge-workspace-config"])
         .stdin(Stdio::null())
         .env("HOME", &uhome)
+        .env("CODEX_HOME", &script_codex_home)
         .env("TCAS_HOME", &tcas_home)
         .env("TCAS_SYSTEM_BIN_DIR", &fake_sys_bin)
         .env("PATH", base_sys_path)
@@ -630,6 +1001,8 @@ exec "{real_curl}" "$@"
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .env_remove("ANTIGRAVITY_AGENT")
+        .env_remove("CODEX_SESSION_ID")
+        .env_remove("CODEX_THREAD_ID")
         .output()
         .unwrap();
     let up_out = String::from_utf8_lossy(&uninst_purge.stdout);

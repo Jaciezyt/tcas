@@ -16,7 +16,7 @@
 - **受支持的 Harness**：
   - **Claude Code**：最低要求 `2.1.295`（需要 hook 的 `onFailure` 支持；已实测 `2.1.327 - 2.1.331`）。
   - **Antigravity CLI（AGY）**：最低要求 `1.5.16`（已实测 `1.5.16`）。
-  - **Codex**：**尚未内置插件**（目前处于规划阶段，`tcas plugin install` 仅支持 `claude` 与 `agy`）。
+  - **OpenAI Codex CLI（`codex`）**：最低要求 `0.166.0`（已实测 `0.166.0`）。
 
 ---
 
@@ -30,7 +30,7 @@
 curl -fsSL https://raw.githubusercontent.com/Jaciezyt/tcas/main/scripts/install.sh | sh
 ```
 
-安装脚本默认开启 `--with-plugins`：若本机已有旧版 `tcasd` 运行会先安全停止守护进程；若探测到 `PATH` 中装有 `claude` 或 `agy`，会自动执行 `tcas plugin install <harness>`；最后检查 `~/.local/bin` 是否在 `PATH` 中并运行 `tcas doctor` 验证健康状态。
+安装脚本默认开启 `--with-plugins`：若本机已有旧版 `tcasd` 运行会先安全停止守护进程；若探测到 `PATH` 中装有 `claude`、`agy` 或 `codex`，会自动执行 `tcas plugin install <harness>`；最后检查 `~/.local/bin` 是否在 `PATH` 中并运行 `tcas doctor` 验证健康状态。
 
 常用选项与环境变量：
 
@@ -68,7 +68,7 @@ which tcas tcasd
 tcas --version
 ```
 
-> **提示**：如果你使用 **Antigravity CLI（AGY）**，请务必确保 `tcas` 位于系统/用户的 `PATH` 中（例如 `~/.local/bin`、`~/.cargo/bin` 或 `~/.atc/bin`）。与 Claude Code 不同，AGY 的 `run_command` 工具不会把插件自带的 `bin/` 目录加入 `PATH`。
+> **提示**：如果你使用 **Antigravity CLI（AGY）** 或 **OpenAI Codex CLI**，请务必确保 `tcas` 位于系统/用户的 `PATH` 中（例如 `~/.local/bin`、`~/.cargo/bin` 或 `~/.atc/bin`）。与 Claude Code 不同，AGY 的 `run_command` 与 Codex 的 Shell 工具都不会把插件自带的 `bin/` 目录加入 `PATH`。
 
 ---
 
@@ -76,7 +76,7 @@ tcas --version
 
 TCAS 通过轻量级插件接入编码 Agent。插件文件内嵌在 `tcas` 二进制中，执行 `tcas plugin install` 时会自动写入 `~/.tcas/plugins/` 并调用对应 Harness 的 CLI 完成注册和启用。
 
-> 该命令需要对应的 `claude` 或 `agy` 命令已在 `PATH` 中，且**仅限用户在终端运行**（Agent 会话内无法执行，退出码 `6`）。
+> 该命令需要对应的 `claude`、`agy` 或 `codex` 命令已在 `PATH` 中，且**仅限用户在终端运行**（Agent 会话内无法执行，退出码 `6`）。
 
 ### 1. 集成 Claude Code
 
@@ -105,9 +105,16 @@ tcas plugin install agy
 1. 将插件文件写入 `~/.tcas/plugins/tcas/`（包含 `plugin.json`、根目录 `hooks.json`、`bin/tcas` 和 `skills/tcas/SKILL.md`）。
 2. 调用 `agy plugin install ~/.tcas/plugins/tcas`（安装到 `~/.gemini/config/plugins/tcas/`），确保 `bin/tcas` 具有可执行权限并启用插件。
 
-### 3. 关于 Codex
+### 3. 集成 OpenAI Codex CLI
 
-Codex 的钩子与插件适配目前仍在规划中，当前版本的 `tcas plugin install` **不支持** `codex`（运行 `tcas plugin install codex` 会返回 `unknown harness "codex" (known: claude, agy)`）。详见 [集成机制与故障排查](integrations-and-troubleshooting.md#三codex-集成现状)。
+```sh
+tcas plugin install codex
+```
+
+该命令会自动完成以下操作（支持通过环境变量 `CODEX_HOME` 指定自定义配置目录，默认 `~/.codex`）：
+1. 将插件文件写入 `~/.tcas/plugins/codex/`，并在 `~/.tcas/plugins/codex-marketplace/` 生成本地 marketplace（含 `.codex-plugin/plugin.json`、`hooks/hooks.json`、`bin/tcas` 和 `skills/tcas/SKILL.md`）。
+2. 调用 `codex plugin marketplace add` 与 `codex plugin add tcas@tcas --json`，将插件缓存安装至 `$CODEX_HOME/plugins/cache/tcas/tcas/<version>/` 并启用 `[plugins."tcas@tcas"]`。
+3. 通过本地 JSON-RPC 查询 `codex app-server` 的 `hooks/list`，将每个插件钩子的 `trusted_hash` 与 `trusted_content_hash` 无损写入 `$CODEX_HOME/config.toml` 的 `[hooks.state."<key>"]`，使钩子无需任何危险旁路参数即可自动生效。
 
 ### 4. 卸载 Harness 插件
 
@@ -116,14 +123,15 @@ Codex 的钩子与插件适配目前仍在规划中，当前版本的 `tcas plug
 ```sh
 tcas plugin uninstall claude   # 仅卸载 Claude Code 插件与本地 marketplace
 tcas plugin uninstall agy      # 仅卸载 AGY 插件
-tcas plugin uninstall all      # 依次卸载 Claude Code 与 AGY 插件（幂等）
+tcas plugin uninstall codex    # 仅卸载 Codex 插件、marketplace 与 Hook 信任项
+tcas plugin uninstall all      # 依次卸载 Claude Code、AGY 与 Codex 插件（幂等）
 ```
 
-与 `install` 相同，`tcas plugin uninstall` 受 `user_only` 守卫保护（Agent 会话调用返回退出码 `6`），支持 `--json` 输出结构化清理详情。即便本机已卸载 `claude` 或 `agy` CLI，该命令也会安全兜底清理 `~/.tcas/plugins/`、插件缓存目录以及 `~/.claude/` 和 `~/.gemini/config/` 下与 `tcas` 相关的 JSON 条目，同时完整保留其他插件和用户配置。
+与 `install` 相同，`tcas plugin uninstall` 受 `user_only` 守卫保护（Agent 会话调用返回退出码 `6`），支持 `--json` 输出结构化清理详情。即便本机已卸载对应 Harness CLI，该命令也会安全兜底清理 `~/.tcas/plugins/`、插件缓存目录以及 `~/.claude/`、`~/.gemini/config/` 和 `$CODEX_HOME/config.toml` 下与 `tcas` 相关的条目，同时完整保留其他插件、用户其他 hooks、注释和配置。
 
 ### 5. 重启会话并运行健康检查
 
-插件安装完成后，**重启正在运行的 Claude Code 或 AGY 会话**使其加载新钩子，然后执行诊断：
+插件安装完成后，**重启正在运行的 Claude Code、AGY 或 Codex 会话**使其加载新钩子，然后执行诊断：
 
 ```sh
 tcas doctor
@@ -133,7 +141,7 @@ tcas doctor
 - `tcas` 与 `tcasd` 的运行状态和版本/协议是否一致
 - 当前目录是否处于已打开的 workspace 以及各仓库 Git hooks 状态
 - 本机 `git` 是否支持配置式钩子
-- `claude` 与 `agy` 的版本、插件安装与启用状态，以及 `tcas` 是否在 `PATH`
+- `claude`、`agy` 与 `codex` 的版本、插件/Hooks/Skills 安装启用与信任状态，以及 `tcas` 是否在 `PATH`
 - 生效的豁免目录（exempt）以及配置文件是否存在语法错误或路径冲突
 
 > **升级说明**：插件里的 `bin/tcas` 只是转发脚本，升级 `tcas` 本体后通常无需重装插件。但若更新了 `tcas` 版本且旧 `tcasd` 仍在后台运行，请执行 `tcas daemon stop` 重启守护进程以消除版本不匹配警告。
@@ -190,7 +198,7 @@ tcas workspace open ~/Code/app-web ~/Code/app-api
 
 或者把 `roots = ["../app-api"]` 写进主目录的 `.tcas.toml` 中，后续执行 `tcas workspace open` 时会自动一并加载。
 
-> **自动并入机制**：当会话的当前目录已经属于一个打开的 TCAS workspace 时，通过 Claude Code 的 `--add-dir`、`/add-dir`、`.claude/settings*.json` 的 `permissions.additionalDirectories`，或者 AGY 的 `workspacePaths` 附加的额外目录，会在钩子触发时**自动并入**该 workspace 成为持久化根目录（豁免目录、嵌套目录和超过 `open_max_checkouts` 的目录会被安全跳过）。
+> **自动并入机制**：当会话的当前目录已经属于一个打开的 TCAS workspace 时，通过 Claude Code / Codex 的 `--add-dir`、`/add-dir`、`.claude/settings*.json` 的 `permissions.additionalDirectories`，或者 AGY 的 `workspacePaths` 附加的额外目录，会在钩子触发时**自动并入**该 workspace 成为持久化根目录（豁免目录、嵌套目录和超过 `open_max_checkouts` 的目录会被安全跳过）。
 
 ### 场景 D：严格模式打开
 
@@ -309,7 +317,7 @@ curl -fsSL https://raw.githubusercontent.com/Jaciezyt/tcas/main/scripts/uninstal
 
 `uninstall.sh` 严格按以下顺序清理，确保不留坏钩子或残余配置：
 1. **清理所有仓库 Git hooks**：综合 `tcas workspace list --json`、`$TCAS_HOME/workspaces.json` 与 `$TCAS_HOME/tcas.db` 发现全部受管仓库，先执行 `tcas git-hooks remove` 并兜底清除 `.git/config` 中的 `include.path "$TCAS_HOME/git-hooks.gitconfig"`。
-2. **卸载全部 Agent 插件**：调用 `tcas plugin uninstall all`，并兜底清理 Claude Code 与 AGY 的插件缓存目录与 JSON 注册项（不会误删其他无关插件）。
+2. **卸载全部 Agent 插件**：调用 `tcas plugin uninstall all`，并兜底清理 Claude Code、AGY 与 Codex 的插件缓存目录与配置注册项（不会误删其他无关插件或用户自定义 hooks）。
 3. **停止后台守护进程**：执行 `tcas daemon stop` 并兜底检查 `$TCAS_HOME/tcasd.pid` 确保 `tcasd` 退出。
 4. **删除数据目录**：移除 `$TCAS_HOME`（默认 `~/.tcas`，包含数据库、套接字、日志、插件与会话记录）。
 5. **删除已安装二进制**：清理 `$TCAS_INSTALL_DIR`、`~/.local/bin`、`~/.cargo/bin`、`~/.atc/bin`、`/usr/local/bin` 及 `PATH` 中的 `tcas` 与 `tcasd`。

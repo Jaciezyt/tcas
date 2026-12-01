@@ -1,6 +1,6 @@
 # 集成机制与故障排查
 
-本文说明 TCAS 如何与 Claude Code、Antigravity CLI（AGY）及 ATC 调度器协作，详解 Bash 守卫与 Git hooks 的防护边界，并提供 `tcas doctor` 解读与常见故障排查清单。
+本文说明 TCAS 如何与 Claude Code、Antigravity CLI（AGY）、OpenAI Codex CLI 及 ATC 调度器协作，详解 Bash 守卫与 Git hooks 的防护边界，并提供 `tcas doctor` 解读与常见故障排查清单。
 
 返回 [用户指南总览](README.md)。
 
@@ -62,15 +62,27 @@ AGY 的钩子事件包括 `SessionStart`、`PreInvocation`、`PostInvocation`、
 
 ---
 
-## 三、Codex 集成现状
+## 三、OpenAI Codex CLI 钩子工作机制
 
-当前版本**尚未内置 Codex 插件**，`tcas plugin install` 与 `tcas plugin path` 仅支持 `claude` 和 `agy`。
+通过 `tcas plugin install codex` 安装后，插件源文件位于 `~/.tcas/plugins/codex/`（本地 marketplace 位于 `~/.tcas/plugins/codex-marketplace/`），并缓存至 `$CODEX_HOME/plugins/cache/tcas/tcas/<version>/`（默认 `CODEX_HOME=~/.codex`，要求 `codex >= 0.166.0`）。
 
-- 原因：Codex 的 `apply_patch` 补丁路径解析、插件钩子规范与后台异步唤醒机制尚待完整探针验证与适配。
-- 临时协作方式：如果需要在同一个受管仓库里临时并行运行 Codex，你可以：
-  1. 在启动前设置自定义会话 ID（如 `export TCAS_SESSION=codex:manual-1`），让它主动通过 `tcas lease acquire` / `tcas commit` 参与协作；
-  2. 依靠 TCAS 已安装在仓库中的 Git hooks（`pre-commit`、`pre-rebase`、`stash`）防止提交与变基冲突。
-  请注意，在无插件的情况下，Codex 的直接文件写入不会在 `PreToolUse` 阶段被事前拦截。
+### 1. 插件安装、强制 Hook 信任与 `PATH` 要求
+
+- **强制 Hook 信任机制**：Codex 0.166.0 默认将所有非托管钩子标为 `untrusted`（未信任时不执行）。`tcas plugin install codex` 在调用 `codex plugin marketplace add` 与 `codex plugin add tcas@tcas --json` 后，会自动启动本地 `codex app-server` 查询 `hooks/list`，并将全部 `tcas@tcas` 钩子的 `trusted_hash` 与 `trusted_content_hash` 无损写入 `$CODEX_HOME/config.toml` 的 `[hooks.state."<key>"]`，无需传入 `--dangerously-bypass-hook-trust`。
+- **钩子启动与进程祖先链**：钩子命令写作 `exec "${PLUGIN_ROOT}/bin/tcas" hook codex`，消除中间 shell，使 `getppid()` 在无头 `codex exec` 与交互 TUI 模式下都直接指向会话级 `codex` 进程，支撑存活检查与环境变量清空后的祖先链回溯。
+- **`PATH` 要求**：与 AGY 一样，Codex 的 Shell 工具不会把插件 `bin/` 加入 `PATH`，请确保 `tcas` 位于用户 `PATH` 中（`tcas doctor` 会自动检查）。
+
+### 2. 工具与事件适配要点
+
+| 事件 / 特性 | Codex 行为与 TCAS 处理方式 |
+|---|---|
+| `SessionStart` / `UserPromptSubmit` | 支持 `startup` / `resume` / `clear` / `compact` / `fork` 及 `--add-dir` 自动并入；通过 `hookSpecificOutput.additionalContext` 向模型注入 workspace 说明与待发通知 |
+| `PreToolUse`（`apply_patch`） | 解析 `tool_input.command` 中 `*** Begin Patch ... *** End Patch` 内的全部 `Update File`、`Add File`、`Move to`（重命名源路径与目标路径双锁）与 `Delete File` 路径，相对 `cwd` 规范化后执行**全有或全无（all-or-nothing）**原子租约申请；拦截 `.tcas.toml` 与 `$TCAS_HOME` |
+| `PreToolUse`（`Bash`）与 `PermissionRequest` | 执行与 Claude Code 相同的命令护栏与对账窗口逻辑；在 `-a on-request` 交互审批模式下，通过 `PermissionRequest` 返回 `decision.behavior = "allow"` 自动放行安全的非等待 `tcas` 子命令 |
+| **自兜底失败即拒绝（Fail-closed）** | Codex 0.166.0 忽略 `onFailure: "block"`，在退出码 1、非法 JSON、超时或二进制缺失时默认放行（fail-open）。因此 `plugins/codex/bin/tcas` 与 `tcas hook codex` 采用短于配置超时的内部 deadline，在全部异常分支主动返回显式 `PreToolUse` `deny` JSON |
+| **不支持后台 `tcas lease wait`** | Codex 的 `unified_exec` 命令提前 yield 后既不触发 `PostToolUse`，也不会在空闲回合结束后自动唤醒模型。因此拒绝提示中不引导 `tcas lease wait`（改为在后续回合收到释放通知），并对误调的前台 `tcas lease wait` 直接给出清晰拒绝提示防止卡死会话 |
+| `PostToolUse`、`Stop`、`SubagentStop`、`SessionEnd` | Shell 非零退出仍走 `PostToolUse`；上下文不匹配失败的 `apply_patch` 及提前 yield 的 Shell 命令由 `Stop` / `SubagentStop` 统一关闭并对账；`SessionEnd` 遵循 Codex 强制夹紧的 3 秒超时上限（内部时限 2 秒） |
+| 子 Agent 会话身份 | Codex 子 Agent 的 Shell 环境中 `CODEX_SESSION_ID` 为父会话 ID、`CODEX_THREAD_ID` 为子 Agent ID，`tcas` 优先读取 `CODEX_SESSION_ID`，确保父子共享 `codex:<session_id>` 租约 |
 
 ---
 
@@ -162,14 +174,15 @@ tcas doctor
 tcas doctor --json
 ```
 
-`tcas doctor` 的重要特性是**只读诊断、绝不自动启动 `tcasd`**。输出包含六个区块：
+`tcas doctor` 的重要特性是**只读诊断、绝不自动启动 `tcasd`**。输出包含七个区块：
 
 1. **CLI 与守护进程（`tcas` / `tcasd`）**：显示双方版本号与协议版本；若发现版本不一致，会明确提示运行 `tcas daemon stop` 重启守护进程。
 2. **当前 Workspace（`workspace`）**：显示名称、ID、模式、全部根目录，以及每个发现的仓库种类、分支和 Git hooks 是否已安装。
 3. **Git 能力（`git`）**：实际在临时仓库中探测一次本机 `git` 是否支持配置式钩子（`config hooks: supported / NOT supported`）。
 4. **Claude Code（`claude`）**：检测版本是否满足最低版本（`2.1.295`）及是否在已测范围内、插件目录完整性、`tcas@tcas` 安装与启用状态、缓存中 `bin/tcas` 可执行权限。
 5. **Antigravity CLI（`agy`）**：检测版本是否满足最低版本（`1.5.16`）、插件目录完整性、安装目录 `hooks.json` 与 `bin/tcas` 权限、插件启用状态，以及 **`tcas` 是否在 `PATH` 中**。
-6. **豁免列表与问题汇总（`exempt directories` / `problems` / `conflicts`）**：列出全部生效豁免项及来源，并集中报出 `config.toml` 或 `.tcas.toml` 语法错误、workspace root 落入豁免目录等冲突。
+6. **OpenAI Codex CLI（`codex`）**：检测版本是否满足最低版本（`0.166.0`）、插件目录完整性、`tcas@tcas` 启用态、`$CODEX_HOME/config.toml` 中 Hook 信任状态（`hooks trusted / UNTRUSTED`）、缓存中的 `hooks/hooks.json` / `skills/tcas/SKILL.md` / `bin/tcas` 可执行权限，以及 **`tcas` 是否在 `PATH` 中**。
+7. **豁免列表与问题汇总（`exempt directories` / `problems` / `conflicts`）**：列出全部生效豁免项及来源，并集中报出 `config.toml` 或 `.tcas.toml` 语法错误、workspace root 落入豁免目录等冲突。
 
 ---
 
@@ -219,10 +232,14 @@ tcas doctor --json
 - **原因**：持有会话进程仍在，但已超过 `stalled_after_secs`（默认 30 分钟）无任何活动且文件有未提交改动。
 - **修复**：回到原会话继续完成并提交，或在用户终端使用 `tcas lease transfer <file> --to <session>` / `tcas session end <old-session>` 接管处理。
 
-### 5. AGY 会话里 Agent 报告 `command not found: tcas`
+### 5. AGY 或 Codex 会话里 Agent 报告 `command not found: tcas`，或 Codex 钩子未触发（`hooks UNTRUSTED`）
 
-- **原因**：AGY 的 `run_command` 不会把插件的 `bin/` 目录加入 `PATH`。
-- **修复**：确认 `~/.cargo/bin`（或 `tcas` 所在目录）已写入你的登录 Shell 配置文件（如 `~/.zshrc` / `~/.bashrc`），运行 `tcas doctor` 确认不再出现 `tcas is not on PATH` 提示，并重启 AGY 会话。
+- **原因**：
+  - AGY 的 `run_command` 与 Codex 的 Shell 工具都不会把插件 `bin/` 目录加入 `PATH`。
+  - 若升级 `tcas` 改变了可执行文件路径，或手动编辑了缓存内的 `bin/tcas` / `hooks/hooks.json`，Codex 计算出的文件哈希会与 `$CODEX_HOME/config.toml` 中记录的 `trusted_content_hash` 不一致，从而将钩子降级为 `untrusted`。
+- **修复**：
+  - 确认 `~/.local/bin` 或 `~/.cargo/bin` 已写入登录 Shell 配置（如 `~/.zshrc` / `~/.bashrc`）。
+  - 若 `tcas doctor` 显示 `hooks UNTRUSTED`，重新运行 `tcas plugin install codex` 刷新信任哈希，并重启 Codex 会话。
 
 ### 6. 用户自己在终端 `git commit` / `git stash` / `git rebase` 被拒绝
 
@@ -263,5 +280,5 @@ tcas whoami
 ```
 
 - 在普通用户终端应输出 `user (no session)`。
-- 在 Claude Code / AGY 会话的 Shell 工具内应输出 `session claude:...` 或 `session agy:...`。
-- 若需临时排查或紧急脱离 TCAS 保护，可用 `TCAS_DISABLE=1 claude` / `TCAS_DISABLE=1 agy` 启动单次无保护会话，或通过 `claude plugin disable tcas@tcas` / `agy plugin disable tcas` 停用插件。
+- 在 Claude Code / AGY / Codex 会话的 Shell 工具内应输出 `session claude:...`、`session agy:...` 或 `session codex:...`。
+- 若需临时排查或紧急脱离 TCAS 保护，可用 `TCAS_DISABLE=1 claude` / `TCAS_DISABLE=1 agy` / `TCAS_DISABLE=1 codex` 启动单次无保护会话，或通过 `claude plugin disable tcas@tcas` / `agy plugin disable tcas` / `tcas plugin uninstall codex` 停用插件。

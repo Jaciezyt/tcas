@@ -5,6 +5,7 @@
 
 mod agy;
 mod claude;
+mod codex;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -28,23 +29,29 @@ const START_WAIT: Duration = Duration::from_secs(2);
 
 pub fn run(harness: &str) -> i32 {
     if std::env::var_os("TCAS_DISABLE").is_some_and(|v| !v.is_empty()) {
-        let mut input = String::new();
-        let _ = std::io::stdin().take(16 << 20).read_to_string(&mut input);
+        let mut buf = Vec::new();
+        let _ = std::io::stdin().take(16 << 20).read_to_end(&mut buf);
         if harness == "agy" {
+            let input = String::from_utf8_lossy(&buf);
             return agy::disabled(&input);
         }
         return 0;
     }
-    let mut input = String::new();
-    if std::io::stdin().take(16 << 20).read_to_string(&mut input).is_err() {
+    let mut buf = Vec::new();
+    if std::io::stdin().take(16 << 20).read_to_end(&mut buf).is_err() {
         eprintln!("tcas hook: cannot read the hook input");
+        if harness == "codex" && Local::load().has_workspaces() {
+            return 2;
+        }
         return 1;
     }
+    let input = String::from_utf8_lossy(&buf);
     match harness {
         "claude" => claude::run(&input),
         "agy" => agy::run(&input),
+        "codex" => codex::run(&input),
         other => {
-            eprintln!("tcas hook: unknown harness {other:?} (known: claude, agy)");
+            eprintln!("tcas hook: unknown harness {other:?} (known: claude, agy, codex)");
             1
         }
     }
@@ -265,6 +272,31 @@ pub fn wait_in_background(command: &str, bg_how: &str) -> String {
     )
 }
 
+/// Denial text for harnesses without background auto-wakeup (harness.md sections 6 and 11):
+/// omits `tcas lease wait` and tells the model it will be notified on a later turn once free.
+pub fn denial_text_no_wait(r: &HookResponse) -> String {
+    let mut t = r.reason.clone().unwrap_or_else(|| "tcas: refused.".into());
+    if r.wait_command.is_some() && !r.needs_user {
+        let (it_is, file) = if r.wait_many {
+            ("they are", "these files")
+        } else {
+            ("it is", "this file")
+        };
+        t.push_str(&format!(
+            "\nKeep working on something that does not depend on {file}, or end your turn and tell the user; \
+             you will be notified on a later turn when {it_is} free."
+        ));
+    }
+    t
+}
+
+pub fn wait_unsupported() -> String {
+    "tcas: tcas lease wait is not supported in Codex because Codex does not wake an idle session when a \
+     background command finishes, and running it in the foreground would block this turn. Work on unrelated \
+     files or end your turn and tell the user; you will be notified on a later turn once the lease is free."
+        .into()
+}
+
 pub enum PreBashDecision {
     PassThrough,
     AllowTcas,
@@ -303,6 +335,9 @@ pub fn check_pre_bash(
         let words: Vec<&str> = tcas_args.iter().map(String::as_str).filter(|a| *a != "--json").collect();
         let is_wait = words.len() >= 2 && words[0] == "lease" && words[1] == "wait";
         let is_approved = approved(&words);
+        if is_wait && p.bg_how.is_empty() {
+            return PreBashDecision::Deny(wait_unsupported());
+        }
         if is_wait && !p.wait_is_bg {
             if approve {
                 return PreBashDecision::RewriteWaitToBackground;
@@ -314,8 +349,13 @@ pub fn check_pre_bash(
         }
         return PreBashDecision::PassThrough;
     }
-    if guard::has_tcas_wait(&parsed) && !p.wait_is_bg {
-        return PreBashDecision::Deny(wait_in_background(p.command, p.bg_how));
+    if guard::has_tcas_wait(&parsed) {
+        if p.bg_how.is_empty() {
+            return PreBashDecision::Deny(wait_unsupported());
+        }
+        if !p.wait_is_bg {
+            return PreBashDecision::Deny(wait_in_background(p.command, p.bg_how));
+        }
     }
     if let Some(reason) = protected_in(local, p.cwd, &base.workspace_dirs, &parsed, home.as_deref()) {
         return PreBashDecision::Deny(reason);
@@ -341,7 +381,12 @@ pub fn check_pre_bash(
     let h = HookRequest { event: "pre_tool".into(), tool: Some(tool), ..base };
     match contact(local, &h, deadline) {
         Ok(r) if r.decision.as_deref() == Some("deny") => {
-            PreBashDecision::Deny(denial_text(&r, p.bg_how))
+            let msg = if p.bg_how.is_empty() {
+                denial_text_no_wait(&r)
+            } else {
+                denial_text(&r, p.bg_how)
+            };
+            PreBashDecision::Deny(msg)
         }
         Ok(_) => PreBashDecision::PassThrough,
         // Fail-closed whenever the command concerns a workspace OR comes from a known TCAS session.

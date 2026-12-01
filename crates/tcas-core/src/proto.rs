@@ -428,7 +428,7 @@ pub struct HookTool {
     /// The harness's own name for the tool, for messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// edit, read: absolute paths.
+    /// edit, read: absolute paths (single file or multi-path `apply_patch` / `MultiEdit`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -457,7 +457,7 @@ pub struct HookRequest {
     pub pid: i32,
     #[serde(default)]
     pub pid_started_at: i64,
-    /// session_start: `startup`, `resume`, `clear`, `compact`. session_end: the harness's reason.
+    /// session_start: `startup`, `resume`, `clear`, `compact`, `fork`. session_end: the harness's reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

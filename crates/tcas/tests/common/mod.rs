@@ -55,6 +55,10 @@ pub fn user_git(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .env_remove("ANTIGRAVITY_AGENT")
+        .env_remove("CODEX_SESSION_ID")
+        .env_remove("CODEX_THREAD_ID")
+        .env_remove("CODEX_SANDBOX")
+        .env_remove("CODEX_CI")
         .env_remove("TCAS_ALLOW")
         .stdin(Stdio::null());
     for (k, v) in env {
@@ -114,7 +118,12 @@ impl T {
             .env_remove("TCAS_SESSION")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-            .env_remove("ANTIGRAVITY_AGENT");
+            .env_remove("ANTIGRAVITY_AGENT")
+            .env_remove("CODEX_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CODEX_SANDBOX")
+            .env_remove("CODEX_CI")
+            .env_remove("CODEX_HOME");
         if let Some(s) = session {
             c.env("TCAS_SESSION", s);
         }

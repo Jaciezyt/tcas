@@ -66,7 +66,7 @@ jobs:
 
       - name: Check wrapper scripts
         run: |
-          for script in plugins/claude/bin/tcas plugins/agy/bin/tcas; do
+          for script in plugins/claude/bin/tcas plugins/agy/bin/tcas plugins/codex/bin/tcas; do
             test -x "$script"
             sh -n "$script"
           done
@@ -77,7 +77,18 @@ jobs:
           import json, pathlib, tomllib
 
           with open("Cargo.toml", "rb") as f:
-              ws_version = tomllib.load(f)["workspace"]["package"]["version"]
+            ws_version = tomllib.load(f)["workspace"]["package"]["version"]
+
+          required = [
+              pathlib.Path("plugins/claude/.claude-plugin/plugin.json"),
+              pathlib.Path("plugins/claude/hooks/hooks.json"),
+              pathlib.Path("plugins/agy/plugin.json"),
+              pathlib.Path("plugins/agy/hooks.json"),
+              pathlib.Path("plugins/codex/.codex-plugin/plugin.json"),
+              pathlib.Path("plugins/codex/hooks/hooks.json"),
+          ]
+          for req in required:
+              assert req.is_file(), f"missing required plugin manifest: {req}"
 
           json_files = sorted(pathlib.Path("plugins").rglob("*.json"))
           assert json_files, "no plugin JSON files found"

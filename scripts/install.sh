@@ -19,10 +19,10 @@ usage() {
 Usage: install.sh [OPTIONS]
 
 Download, verify, and install TCAS (`tcas` and `tcasd`), optionally registering
-harness plugins for Claude Code and Antigravity CLI (AGY).
+harness plugins for Claude Code, Antigravity CLI (AGY), and OpenAI Codex CLI.
 
 Options:
-  --with-plugins        Auto-detect `claude` and `agy` on PATH and install plugins (default).
+  --with-plugins        Auto-detect `claude`, `agy`, and `codex` and install plugins (default).
   --no-plugins          Install binaries only; skip harness plugin setup.
   --install-dir <dir>   Override installation directory (default: $TCAS_INSTALL_DIR or ~/.local/bin).
   --version <ver>       Install a specific version/tag (e.g. v0.1.0 or 0.1.0).
@@ -50,7 +50,7 @@ die() {
   exit 1
 }
 
-if [ -n "${TCAS_SESSION:-}" ] || [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] || [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] || [ -n "${ANTIGRAVITY_AGENT:-}" ]; then
+if [ -n "${TCAS_SESSION:-}" ] || [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] || [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] || [ -n "${ANTIGRAVITY_AGENT:-}" ] || [ -n "${CODEX_SESSION_ID:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ]; then
   printf 'error: install.sh is only for the user and cannot be run inside an agent session.\n' >&2
   exit 6
 fi
@@ -361,8 +361,21 @@ if [ "${WITH_PLUGINS}" -eq 1 ]; then
       warn "failed to install AGY plugin automatically; run 'tcas plugin install agy' manually"
     fi
   fi
+  CODEX_HOME_DIR="$(expand_tilde "${CODEX_HOME:-${HOME}/.codex}")"
+  if command -v codex >/dev/null 2>&1; then
+    FOUND_HARNESS=1
+    log "Detected codex CLI; installing TCAS plugin for Codex"
+    if ! CODEX_HOME="${CODEX_HOME_DIR}" PATH="${INSTALL_DIR}:${ORIG_PATH}" "${INSTALL_DIR}/tcas" plugin install codex; then
+      warn "failed to install Codex plugin automatically; run 'tcas plugin install codex' manually"
+    fi
+  elif [ -d "${CODEX_HOME_DIR}" ]; then
+    FOUND_HARNESS=1
+    log "Detected ${CODEX_HOME_DIR} without codex CLI on PATH; staging TCAS plugin files for Codex"
+    PATH="${INSTALL_DIR}:${ORIG_PATH}" "${INSTALL_DIR}/tcas" plugin path codex >/dev/null 2>&1 || true
+    warn "codex CLI not found on PATH; run 'tcas plugin install codex' once codex is on PATH"
+  fi
   if [ "${FOUND_HARNESS}" -eq 0 ]; then
-    log "No claude or agy CLI detected on PATH; run 'tcas plugin install <claude|agy>' after installing your harness"
+    log "No claude, agy, or codex CLI detected on PATH; run 'tcas plugin install <claude|agy|codex>' after installing your harness"
   fi
 else
   log "Skipped harness plugin installation (--no-plugins)"

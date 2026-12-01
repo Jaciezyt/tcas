@@ -32,6 +32,12 @@ const AGY_TESTED_MIN: (u64, u64, u64) = (1, 5, 16);
 const AGY_TESTED_MAX: (u64, u64, u64) = (1, 5, 16);
 const AGY_TESTED_RANGE: &str = "1.5.16";
 
+const CODEX_MIN_VERSION: (u64, u64, u64) = (0, 166, 0);
+const CODEX_MIN_STR: &str = "0.166.0";
+const CODEX_TESTED_MIN: (u64, u64, u64) = (0, 166, 0);
+const CODEX_TESTED_MAX: (u64, u64, u64) = (0, 166, 0);
+const CODEX_TESTED_RANGE: &str = "0.166.0";
+
 #[derive(Serialize)]
 struct DaemonSection {
     running: bool,
@@ -108,6 +114,36 @@ struct AgySection {
 }
 
 #[derive(Serialize)]
+struct CodexSection {
+    installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    minimum_version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meets_minimum: Option<bool>,
+    tested_range: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tested: Option<bool>,
+    codex_home: String,
+    plugin_dir: String,
+    plugin_files_ok: bool,
+    marketplace_installed: bool,
+    plugin_installed: bool,
+    plugin_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    installed_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    installed_hooks_ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hooks_trusted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    installed_skills_ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_bin_executable: Option<bool>,
+    tcas_on_path: bool,
+}
+
+#[derive(Serialize)]
 struct DoctorReport {
     cli_version: &'static str,
     protocol_version: u32,
@@ -119,16 +155,28 @@ struct DoctorReport {
     git: GitSection,
     claude: ClaudeSection,
     agy: AgySection,
+    codex: CodexSection,
 }
 
 fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
     let token = s.split_whitespace().next()?;
+    let token = token.strip_prefix('v').unwrap_or(token);
     let core = token.split('-').next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     let patch = parts.next()?.parse().ok()?;
     Some((major, minor, patch))
+}
+
+fn parse_semver_in_output(s: &str) -> Option<(String, (u64, u64, u64))> {
+    for tok in s.split_whitespace() {
+        if let Some(ver) = parse_semver(tok) {
+            let clean = tok.strip_prefix('v').unwrap_or(tok).to_string();
+            return Some((clean, ver));
+        }
+    }
+    None
 }
 
 fn git_info() -> GitSection {
@@ -209,6 +257,41 @@ fn agy_info(x: &Ctx) -> AgySection {
         installed_version: st.installed_version,
         installed_hooks_ok: st.installed_hooks_ok,
         installed_bin_executable: st.installed_bin_executable,
+        tcas_on_path: tcas_on_path(),
+    }
+}
+
+fn codex_info(x: &Ctx) -> CodexSection {
+    let out = Command::new("codex").arg("--version").stdin(Stdio::null()).output();
+    let (installed, version, ver_tuple) = match out {
+        Ok(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            match parse_semver_in_output(&s) {
+                Some((ver_str, tuple)) => (true, Some(ver_str), Some(tuple)),
+                None => (true, Some(s), None),
+            }
+        }
+        _ => (false, None, None),
+    };
+    let st = plugin::codex_state(&x.c.home);
+    CodexSection {
+        installed,
+        version,
+        minimum_version: CODEX_MIN_STR,
+        meets_minimum: ver_tuple.map(|v| v >= CODEX_MIN_VERSION),
+        tested_range: CODEX_TESTED_RANGE,
+        tested: ver_tuple.map(|v| v >= CODEX_TESTED_MIN && v <= CODEX_TESTED_MAX),
+        codex_home: fsys::to_str(&st.codex_home),
+        plugin_dir: fsys::to_str(&st.plugin_dir),
+        plugin_files_ok: st.plugin_files_ok,
+        marketplace_installed: st.marketplace_installed,
+        plugin_installed: st.plugin_installed,
+        plugin_enabled: st.plugin_enabled,
+        installed_version: st.installed_version,
+        installed_hooks_ok: st.installed_hooks_ok,
+        hooks_trusted: st.hooks_trusted,
+        installed_skills_ok: st.installed_skills_ok,
+        cache_bin_executable: st.cache_bin_executable,
         tcas_on_path: tcas_on_path(),
     }
 }
@@ -350,6 +433,7 @@ pub fn run(x: &Ctx) -> i32 {
     let tcas_git = tcasd::git::Git::new();
     let claude = claude_info(x);
     let agy = agy_info(x);
+    let codex = codex_info(x);
 
     let cli_version = env!("CARGO_PKG_VERSION");
     let home_str = fsys::to_str(&x.c.home.dir);
@@ -459,6 +543,7 @@ pub fn run(x: &Ctx) -> i32 {
         git,
         claude,
         agy,
+        codex,
     };
 
     if x.json {
@@ -609,6 +694,64 @@ fn print_human(x: &Ctx, r: &DoctorReport) {
     }
     if r.agy.installed && !r.agy.tcas_on_path {
         println!("  note: tcas is not on PATH (AGY run_command does not add plugin bin/ to PATH)");
+    }
+
+    println!();
+    if r.codex.installed {
+        let min_s = match r.codex.meets_minimum {
+            Some(true) => "ok",
+            Some(false) => "TOO OLD",
+            None => "unknown",
+        };
+        let test_s = match r.codex.tested {
+            Some(true) => "yes",
+            Some(false) => "untested",
+            None => "unknown",
+        };
+        println!(
+            "codex      {} (minimum {}: {min_s}; tested {}: {test_s})",
+            r.codex.version.as_deref().unwrap_or("?"),
+            r.codex.minimum_version,
+            r.codex.tested_range
+        );
+    } else {
+        println!("codex      not found on PATH");
+    }
+    println!(
+        "  plugin files ({}): {}",
+        x.o.tilde(&r.codex.plugin_dir),
+        if r.codex.plugin_files_ok { "ok" } else { "missing or incomplete" }
+    );
+    let codex_inst = match (r.codex.plugin_installed, r.codex.plugin_enabled, r.codex.hooks_trusted) {
+        (true, true, Some(true)) => {
+            let v = r.codex.installed_version.as_deref().unwrap_or("?");
+            format!("installed ({v}), enabled, hooks trusted")
+        }
+        (true, true, _) => {
+            let v = r.codex.installed_version.as_deref().unwrap_or("?");
+            format!("installed ({v}), enabled, hooks UNTRUSTED")
+        }
+        (true, false, _) => {
+            let v = r.codex.installed_version.as_deref().unwrap_or("?");
+            format!("installed ({v}), DISABLED")
+        }
+        (false, _, _) => "not installed (run: tcas plugin install codex)".into(),
+    };
+    println!("  installed (tcas@tcas): {codex_inst}");
+    if r.codex.installed_hooks_ok == Some(false) {
+        println!("  warning: cached plugin is missing hooks/hooks.json; reinstall with: tcas plugin install codex");
+    }
+    if r.codex.hooks_trusted == Some(false) {
+        println!("  warning: Codex plugin hooks are untrusted in config.toml; reinstall with: tcas plugin install codex");
+    }
+    if r.codex.installed_skills_ok == Some(false) {
+        println!("  warning: cached plugin is missing skills/tcas/SKILL.md; reinstall with: tcas plugin install codex");
+    }
+    if r.codex.cache_bin_executable == Some(false) {
+        println!("  warning: cached bin/tcas is not executable; reinstall with: tcas plugin install codex");
+    }
+    if r.codex.installed && !r.codex.tcas_on_path {
+        println!("  note: tcas is not on PATH (Codex shell tool does not add plugin bin/ to PATH)");
     }
 
     println!();

@@ -2,6 +2,7 @@
 //! (daemon-and-cli.md section 2).
 
 pub mod bashguard;
+pub mod codex_cfg;
 pub mod daemon;
 pub mod engine;
 pub mod git;

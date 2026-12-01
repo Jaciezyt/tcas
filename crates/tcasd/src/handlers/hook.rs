@@ -556,88 +556,144 @@ fn pre_edit(env: &mut Env, sid: &str, h: &HookRequest, t: &HookTool) -> R<HookRe
             return Ok(deny(reason));
         }
     }
-    let mut inputs: Vec<String> = Vec::new();
-    let mut ws_id = None;
+    let mut by_ws: Vec<(String, Vec<String>)> = Vec::new();
     for p in &t.paths {
         let r = env.resolve(p);
         if let Some(m) = r.managed {
-            ws_id.get_or_insert(m.ws);
-            inputs.push(r.abs);
+            if let Some((_, list)) = by_ws.iter_mut().find(|(w, _)| *w == m.ws) {
+                if !list.contains(&r.abs) {
+                    list.push(r.abs);
+                }
+            } else {
+                by_ws.push((m.ws, vec![r.abs]));
+            }
         } else {
             engine::release_if_excluded(env, &r)?;
         }
     }
-    let Some(ws_id) = ws_id else { return Ok(HookResponse::default()) };
-    let ws = env.world.ws(&ws_id).cloned().ok_or_else(|| Fail::bad("workspace vanished"))?;
-    let mode = ws.mode(env.g.cfg.defaults.mode);
-    let strict = mode == Mode::Strict;
-    let req = AcqReq { session: sid, inputs: &inputs, source: Source::Edit, brief: None, check_size: false, record_denial: true };
+    if by_ws.is_empty() {
+        return Ok(HookResponse::default());
+    }
 
-    let acq = if strict {
-        // Nothing is granted implicitly: try, and undo a grant of anything
-        // the session did not already hold.
-        let freed_before = env.freed.borrow().len();
-        let win_before = env.win_ops.borrow().len();
-        env.c.execute_batch("SAVEPOINT strict_edit")?;
-        let acq = engine::acquire(env, &req)?;
-        let new: Vec<_> = acq.result.granted.iter().filter(|g| !g.renewed).map(|g| g.path.clone()).collect();
-        if acq.result.outcome == Outcome::Granted && !new.is_empty() {
-            env.c.execute_batch("ROLLBACK TO strict_edit; RELEASE strict_edit")?;
-            env.freed.borrow_mut().truncate(freed_before);
-            env.win_ops.borrow_mut().truncate(win_before);
-            env.event(Some(&ws_id), Some(sid), "edit.refused", json!({ "paths": inputs, "why": "strict" }))?;
-            let mut reason = text::strict(&v, &new);
-            if !has_session_ws(env, sid, &ws_id)? {
-                let just_opened = store::session(env.c, sid)?.is_some_and(|s| ws.row.created_at > s.started_at);
-                reason.push('\n');
-                reason.push_str(&text::late_denial_note(mode, just_opened));
-            }
-            return Ok(deny(reason));
-        }
-        env.c.execute_batch("RELEASE strict_edit")?;
-        acq
-    } else {
-        engine::acquire(env, &req)?
+    let freed_before = env.freed.borrow().len();
+    let win_before = env.win_ops.borrow().len();
+    env.c.execute_batch("SAVEPOINT pre_edit_atomic")?;
+
+    let rollback = |env: &Env| -> R<()> {
+        env.c.execute_batch("ROLLBACK TO pre_edit_atomic; RELEASE pre_edit_atomic")?;
+        env.freed.borrow_mut().truncate(freed_before);
+        env.win_ops.borrow_mut().truncate(win_before);
+        Ok(())
     };
 
-    match acq.result.outcome {
-        Outcome::Granted => {
-            env.c.execute(
-                "INSERT OR REPLACE INTO open_call(session, agent, call_id, kind, paths, background_id, opened_at) \
-                 VALUES(?1,?2,?3,'edit',?4,NULL,?5)",
-                params![sid, h.agent, t.call_id, serde_json::to_string(&inputs).unwrap(), env.now],
-            )?;
-            reconcile::edited(env, sid, &inputs, env.now);
-            let foreign: Vec<String> =
-                acq.result.granted.iter().filter(|g| g.foreign_changes).map(|g| g.path.display.clone()).collect();
-            if !foreign.is_empty() {
-                env.notice(sid, "edit.foreign_changes", json!({ "workspace": ws_id, "paths": foreign }))?;
+    let mut all_inputs: Vec<String> = Vec::new();
+    let mut foreign_notices: Vec<(String, Vec<String>)> = Vec::new();
+
+    for (ws_idx, (ws_id, inputs)) in by_ws.iter().enumerate() {
+        let Some(ws) = env.world.ws(ws_id).cloned() else {
+            rollback(env)?;
+            return Err(Fail::bad("workspace vanished"));
+        };
+        let mode = ws.mode(env.g.cfg.defaults.mode);
+        let strict = mode == Mode::Strict;
+        let req = AcqReq {
+            session: sid,
+            inputs,
+            source: Source::Edit,
+            brief: None,
+            check_size: false,
+            record_denial: true,
+        };
+        let acq = match engine::acquire(env, &req) {
+            Ok(acq) => acq,
+            Err(e) => {
+                let _ = rollback(env);
+                return Err(e);
             }
-            Ok(HookResponse::default())
-        }
-        Outcome::Denied => {
-            let c = env.c;
-            let mut d = text::denial(&v, &acq.result, |s| store::session(c, s).ok().flatten().and_then(|s| s.ended_at));
-            if !has_session_ws(env, sid, &ws_id)? {
-                let just_opened = store::session(env.c, sid)?.is_some_and(|s| ws.row.created_at > s.started_at);
-                d.reason.push('\n');
-                d.reason.push_str(&text::late_denial_note(mode, just_opened));
+        };
+
+        if strict && acq.result.outcome == Outcome::Granted {
+            // Nothing is granted implicitly: undo any grant of paths this
+            // session did not already hold (all-or-nothing across the call).
+            let new: Vec<_> = acq.result.granted.iter().filter(|g| !g.renewed).map(|g| g.path.clone()).collect();
+            if !new.is_empty() {
+                rollback(env)?;
+                env.event(Some(ws_id), Some(sid), "edit.refused", json!({ "paths": inputs, "why": "strict" }))?;
+                let mut reason = text::strict(&v, &new);
+                if !has_session_ws(env, sid, ws_id)? {
+                    let just_opened = store::session(env.c, sid)?.is_some_and(|s| ws.row.created_at > s.started_at);
+                    reason.push('\n');
+                    reason.push_str(&text::late_denial_note(mode, just_opened));
+                }
+                return Ok(deny(reason));
             }
-            Ok(HookResponse {
-                decision: Some("deny".into()),
-                reason: Some(d.reason),
-                wait_command: d.wait_command,
-                wait_many: d.wait_many,
-                needs_user: d.needs_user,
-                ..HookResponse::default()
-            })
         }
-        Outcome::Refused => Ok(deny(format!(
-            "tcas: {}",
-            acq.result.refusal.unwrap_or_else(|| "this edit is refused.".into())
-        ))),
-        _ => Ok(HookResponse::default()),
+
+        match acq.result.outcome {
+            Outcome::Granted => {
+                all_inputs.extend(inputs.iter().cloned());
+                let foreign: Vec<String> = acq
+                    .result
+                    .granted
+                    .iter()
+                    .filter(|g| g.foreign_changes)
+                    .map(|g| g.path.display.clone())
+                    .collect();
+                if !foreign.is_empty() {
+                    foreign_notices.push((ws_id.clone(), foreign));
+                }
+            }
+            Outcome::Denied => {
+                let acq = if ws_idx == 0 {
+                    // Nothing was granted in any earlier workspace; keep the
+                    // housekeeping, interest, and `lease.denied` event written here.
+                    env.c.execute_batch("RELEASE pre_edit_atomic")?;
+                    acq
+                } else {
+                    // Undo grants made in earlier workspaces so multi-path edits
+                    // remain strictly all-or-nothing, then record this denial cleanly.
+                    rollback(env)?;
+                    engine::acquire(env, &req)?
+                };
+                let c = env.c;
+                let mut d =
+                    text::denial(&v, &acq.result, |s| store::session(c, s).ok().flatten().and_then(|s| s.ended_at));
+                if !has_session_ws(env, sid, ws_id)? {
+                    let just_opened = store::session(env.c, sid)?.is_some_and(|s| ws.row.created_at > s.started_at);
+                    d.reason.push('\n');
+                    d.reason.push_str(&text::late_denial_note(mode, just_opened));
+                }
+                return Ok(HookResponse {
+                    decision: Some("deny".into()),
+                    reason: Some(d.reason),
+                    wait_command: d.wait_command,
+                    wait_many: d.wait_many,
+                    needs_user: d.needs_user,
+                    ..HookResponse::default()
+                });
+            }
+            Outcome::Refused => {
+                rollback(env)?;
+                return Ok(deny(format!(
+                    "tcas: {}",
+                    acq.result.refusal.unwrap_or_else(|| "this edit is refused.".into())
+                )));
+            }
+            _ => {}
+        }
     }
+
+    env.c.execute_batch("RELEASE pre_edit_atomic")?;
+    env.c.execute(
+        "INSERT OR REPLACE INTO open_call(session, agent, call_id, kind, paths, background_id, opened_at) \
+         VALUES(?1,?2,?3,'edit',?4,NULL,?5)",
+        params![sid, h.agent, t.call_id, serde_json::to_string(&all_inputs).unwrap(), env.now],
+    )?;
+    reconcile::edited(env, sid, &all_inputs, env.now);
+    for (ws_id, foreign) in foreign_notices {
+        env.notice(sid, "edit.foreign_changes", json!({ "workspace": ws_id, "paths": foreign }))?;
+    }
+    Ok(HookResponse::default())
 }
 
 fn post_tool(env: &mut Env, sid: &str, h: &HookRequest) -> R<HookResponse> {

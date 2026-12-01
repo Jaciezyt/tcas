@@ -1,0 +1,81 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "exec \"${PLUGIN_ROOT}/bin/tcas\" hook codex", "timeout": 5 }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "exec \"${PLUGIN_ROOT}/bin/tcas\" hook codex", "timeout": 3 }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "apply_patch",
+        "hooks": [
+          { "type": "command", "command": "exec \"${PLUGIN_ROOT}/bin/tcas\" hook codex", "timeout": 8, "onFailure": "block" }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "exec \"${PLUGIN_ROOT}/bin/tcas\" hook codex", "timeout": 10, "onFailure": "block" }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "exec \"${PLUGIN_ROOT}/bin/tcas\" hook codex", "timeout": 5 }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "apply_patch",
+        "hooks": [
+          { "type": "command", "command": "exec \"${PLUGIN_ROOT}/bin/tcas\" hook codex", "timeout": 5 }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "exec \"${PLUGIN_ROOT}/bin/tcas\" hook codex", "timeout": 10 }
+        ]
+      },
+      {
+        "matcher": "Read|Grep",
+        "hooks": [
+          { "type": "command", "command": "exec \"${PLUGIN_ROOT}/bin/tcas\" hook codex", "timeout": 3 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "exec \"${PLUGIN_ROOT}/bin/tcas\" hook codex", "timeout": 5 }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "exec \"${PLUGIN_ROOT}/bin/tcas\" hook codex", "timeout": 5 }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "exec \"${PLUGIN_ROOT}/bin/tcas\" hook codex", "timeout": 3 }
+        ]
+      }
+    ]
+  }
+}
