@@ -78,6 +78,7 @@ pub fn dispatch_with_cleanup(
                 "git.hook" => git::hook(env, &req),
                 "commit.prepare" => git::prepare(env, &req),
                 "commit.done" => git::done(env, &req),
+                "commit.abort" => git::abort(env, &req),
                 "git_hooks.install" => git::hooks_install(env, &req),
                 "git_hooks.remove" => git::hooks_remove(env, &req),
                 "git_hooks.status" => git::hooks_status(env, &req),

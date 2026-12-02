@@ -28,6 +28,12 @@ const DISCOVER_EVERY_MS: i64 = 30_000;
 const MAX_PATHS: usize = 300;
 /// How long closed windows and edit calls are remembered for attribution.
 const REMEMBER_MS: i64 = 3_600_000;
+/// How long an in-flight edit call stays active without a matching PostToolUse
+/// or turn/session end before timing out.
+pub const IN_FLIGHT_EDIT_TTL_MS: i64 = 60_000;
+/// How long an in-flight `tcas commit` window stays active without
+/// `commit.done` or `commit.abort` before timing out.
+pub const IN_FLIGHT_COMMIT_TTL_MS: i64 = 60_000;
 
 /// One checkout's state at one moment.
 #[derive(Debug, Clone)]
@@ -63,17 +69,74 @@ pub struct Window {
     pub background: bool,
     /// When `repos` was taken; background windows roll forward.
     pub snap_at: i64,
+    /// Monotonic sequence number at which `repos` was taken.
+    pub snap_seq: u64,
     pub repos: Vec<RepoSnap>,
+}
+
+/// An edit tool call between `pre_edit` and `post_tool("edit")`.
+#[derive(Debug, Clone)]
+pub struct InFlightEdit {
+    pub agent: Option<String>,
+    pub paths: Vec<String>,
+    pub opened_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitActivity {
+    Staged,
+    Committed,
+}
+
+/// A `tcas commit` checkout between `commit.prepare` and `commit.done`/`commit.abort`.
+#[derive(Debug, Clone)]
+pub struct InFlightCommit {
+    pub sid: String,
+    pub repo: String,
+    pub ci: bool,
+    pub paths: Vec<String>,
+    pub opened_at: i64,
+    pub token: Option<String>,
+}
+
+/// Completed staging or commit activity remembered for concurrent Bash windows.
+#[derive(Debug, Clone)]
+pub struct RecentCommit {
+    pub sid: String,
+    pub repo: String,
+    pub ci: bool,
+    pub paths: Vec<String>,
+    pub kind: CommitActivity,
+    pub at: i64,
+    pub seq: u64,
+}
+
+/// An edit tool call recorded for attribution against concurrent Bash windows.
+#[derive(Debug, Clone)]
+struct RecordedEdit {
+    sid: String,
+    call_id: Option<String>,
+    path: String,
+    at: i64,
+    seq: u64,
 }
 
 #[derive(Debug, Default)]
 pub struct Windows {
+    /// Monotonic sequence counter ordering snapshots, edits, and commits.
+    seq: u64,
     /// (session, call ID or `bg:<task id>`).
     open: HashMap<(String, String), Window>,
     /// Closed windows: (session, snapshot time, closed at).
     recent: Vec<(String, i64, i64)>,
-    /// Edit calls: (session, absolute path, at).
-    edits: Vec<(String, String, i64)>,
+    /// Edit calls recorded at `pre_edit` and `post_tool("edit")`.
+    edits: Vec<RecordedEdit>,
+    /// Active edits between `pre_edit` and `post_tool("edit")`: (session, call ID).
+    in_flight_edits: HashMap<(String, String), InFlightEdit>,
+    /// Active `tcas commit` windows between `commit.prepare` and `commit.done`/`commit.abort`.
+    in_flight_commits: Vec<InFlightCommit>,
+    /// Completed staging/commit activity for concurrent window attribution.
+    recent_commits: Vec<RecentCommit>,
     /// Workspace ID to the last discovery.
     discovered: HashMap<String, i64>,
 }
@@ -89,8 +152,38 @@ pub enum WinOp {
     PromoteForeground { sid: String },
     Update { key: (String, String), win: Window },
     Close { key: (String, String), recent: (String, i64, i64) },
-    Edited { sid: String, paths: Vec<String>, now: i64 },
+    Edited { sid: String, call_id: Option<String>, paths: Vec<String>, now: i64 },
+    EditStart { key: (String, String), edit: InFlightEdit, now: i64 },
+    EditEnd { key: (String, String), failed: bool },
+    ClearEdits { sid: String, agent: Option<String> },
+    CommitStart { commit: InFlightCommit, now: i64 },
+    CommitDone {
+        sid: String,
+        repo: String,
+        ci: bool,
+        paths: Vec<String>,
+        token: Option<String>,
+        record_recent: bool,
+        now: i64,
+    },
+    CommitAbort {
+        sid: String,
+        repo: String,
+        ci: bool,
+        paths: Vec<String>,
+        token: Option<String>,
+        staged: bool,
+        now: i64,
+    },
     DropSession { sid: String },
+}
+
+fn path_eq(a: &str, b: &str, ci: bool) -> bool {
+    if ci { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+fn covers_all(planned: &[String], subset: &[String], ci: bool) -> bool {
+    !subset.is_empty() && subset.iter().all(|p| planned.iter().any(|cp| path_eq(cp, p, ci)))
 }
 
 pub fn commit_ops(d: &Daemon, ops: Vec<WinOp>) {
@@ -106,8 +199,9 @@ pub fn commit_ops(d: &Daemon, ops: Vec<WinOp>) {
             WinOp::InvalidateDiscovered(id) => {
                 w.discovered.remove(&id);
             }
-            WinOp::Open { key, win, now } => {
+            WinOp::Open { key, mut win, now } => {
                 w.prune(now);
+                win.snap_seq = w.next_seq();
                 w.open.insert(key, win);
             }
             WinOp::ToBackground { sid, call_id, task } => {
@@ -130,8 +224,9 @@ pub fn commit_ops(d: &Daemon, ops: Vec<WinOp>) {
                     }
                 }
             }
-            WinOp::Update { key, win } => {
+            WinOp::Update { key, mut win } => {
                 if w.open.contains_key(&key) {
+                    win.snap_seq = w.next_seq();
                     w.open.insert(key, win);
                 }
             }
@@ -140,17 +235,86 @@ pub fn commit_ops(d: &Daemon, ops: Vec<WinOp>) {
                     w.recent.push(recent);
                 }
             }
-            WinOp::Edited { sid, paths, now } => {
+            WinOp::Edited { sid, call_id, paths, now } => {
                 w.prune(now);
-                for p in paths {
-                    w.edits.push((sid.clone(), p, now));
+                let seq = w.next_seq();
+                for path in paths {
+                    w.edits.push(RecordedEdit { sid: sid.clone(), call_id: call_id.clone(), path, at: now, seq });
+                }
+            }
+            WinOp::EditStart { key, edit, now } => {
+                w.prune(now);
+                let seq = w.next_seq();
+                let call_id = (!key.1.is_empty()).then(|| key.1.clone());
+                for path in &edit.paths {
+                    w.edits.push(RecordedEdit {
+                        sid: key.0.clone(),
+                        call_id: call_id.clone(),
+                        path: path.clone(),
+                        at: now,
+                        seq,
+                    });
+                }
+                w.in_flight_edits.insert(key, edit);
+            }
+            WinOp::EditEnd { key, failed } => {
+                w.in_flight_edits.remove(&key);
+                if failed && !key.1.is_empty() {
+                    w.edits.retain(|e| !(e.sid == key.0 && e.call_id.as_deref() == Some(key.1.as_str())));
+                }
+            }
+            WinOp::ClearEdits { sid, agent } => {
+                w.in_flight_edits.retain(|(s, _), e| !(*s == sid && e.agent == agent));
+            }
+            WinOp::CommitStart { commit, now } => {
+                w.prune(now);
+                w.in_flight_commits.push(commit);
+            }
+            WinOp::CommitDone { sid, repo, ci, paths, token, record_recent, now } => {
+                w.prune(now);
+                let removed = w.remove_in_flight_commit(&sid, &repo, ci, &paths, token.as_deref());
+                let effective = if paths.is_empty() { removed.clone() } else { paths };
+                if (record_recent || !removed.is_empty()) && !effective.is_empty() {
+                    let seq = w.next_seq();
+                    w.recent_commits.push(RecentCommit {
+                        sid,
+                        repo,
+                        ci,
+                        paths: effective,
+                        kind: CommitActivity::Committed,
+                        at: now,
+                        seq,
+                    });
+                }
+            }
+            WinOp::CommitAbort { sid, repo, ci, paths, token, staged, now } => {
+                w.prune(now);
+                let removed = w.remove_in_flight_commit(&sid, &repo, ci, &paths, token.as_deref());
+                let effective = if paths.is_empty() { removed } else { paths };
+                if staged && !effective.is_empty() {
+                    let seq = w.next_seq();
+                    w.recent_commits.push(RecentCommit {
+                        sid,
+                        repo,
+                        ci,
+                        paths: effective,
+                        kind: CommitActivity::Staged,
+                        at: now,
+                        seq,
+                    });
                 }
             }
             WinOp::DropSession { sid } => {
                 w.open.retain(|(s, _), _| *s != sid);
+                w.in_flight_edits.retain(|(s, _), _| *s != sid);
+                w.in_flight_commits.retain(|c| c.sid != sid);
             }
         }
     }
+}
+
+pub fn prune(d: &Daemon, now: i64) {
+    d.windows().prune(now);
 }
 
 fn is_closing(ops: &[WinOp], target: &(String, String)) -> bool {
@@ -162,9 +326,48 @@ fn is_closing(ops: &[WinOp], target: &(String, String)) -> bool {
 }
 
 impl Windows {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        self.seq
+    }
+
     fn prune(&mut self, now: i64) {
-        self.recent.retain(|r| now - r.2 < REMEMBER_MS);
-        self.edits.retain(|e| now - e.2 < REMEMBER_MS);
+        self.recent.retain(|r| now.saturating_sub(r.2) < REMEMBER_MS);
+        self.edits.retain(|e| now.saturating_sub(e.at) < REMEMBER_MS);
+        self.in_flight_edits.retain(|_, e| now.saturating_sub(e.opened_at) < IN_FLIGHT_EDIT_TTL_MS);
+        self.in_flight_commits.retain(|c| now.saturating_sub(c.opened_at) < IN_FLIGHT_COMMIT_TTL_MS);
+        self.recent_commits.retain(|c| now.saturating_sub(c.at) < REMEMBER_MS);
+    }
+
+    fn remove_in_flight_commit(
+        &mut self,
+        sid: &str,
+        repo: &str,
+        ci: bool,
+        paths: &[String],
+        token: Option<&str>,
+    ) -> Vec<String> {
+        if let Some(tok) = token {
+            let mut removed = Vec::new();
+            let mut kept = Vec::with_capacity(self.in_flight_commits.len());
+            for c in self.in_flight_commits.drain(..) {
+                if c.sid == sid && path_eq(&c.repo, repo, ci || c.ci) && c.token.as_deref() == Some(tok) {
+                    removed.extend(c.paths);
+                } else {
+                    kept.push(c);
+                }
+            }
+            self.in_flight_commits = kept;
+            return removed;
+        }
+        if let Some(idx) = self.in_flight_commits.iter().position(|c| {
+            c.sid == sid
+                && path_eq(&c.repo, repo, ci || c.ci)
+                && (paths.is_empty() || covers_all(&c.paths, paths, ci || c.ci))
+        }) {
+            return self.in_flight_commits.remove(idx).paths;
+        }
+        Vec::new()
     }
 
     fn bg_keys(&self, sid: &str) -> Vec<String> {
@@ -404,6 +607,7 @@ pub fn open(env: &mut Env, sid: &str, agent: Option<&str>, call_id: &str, comman
             command: one,
             background: false,
             snap_at: env.now,
+            snap_seq: 0,
             repos: snaps,
         },
         now: env.now,
@@ -543,7 +747,122 @@ pub fn drop_session(env: &Env, sid: &str) {
 /// An edit call by `sid` on these paths: a change to them in another
 /// session's window is the editor's own (harness.md section 5.2).
 pub fn edited(env: &Env, sid: &str, paths: &[String], now: i64) {
-    env.win_ops.borrow_mut().push(WinOp::Edited { sid: sid.to_string(), paths: paths.to_vec(), now });
+    env.win_ops.borrow_mut().push(WinOp::Edited { sid: sid.to_string(), call_id: None, paths: paths.to_vec(), now });
+}
+
+/// Starts tracking an in-flight edit call for `(sid, call_id)` until
+/// `end_edit`, turn/session end, or timeout. Also records the `pre_edit`
+/// edit timestamp tagged with `call_id`.
+pub fn start_edit(env: &Env, sid: &str, agent: Option<&str>, call_id: &str, paths: &[String], now: i64) {
+    env.win_ops.borrow_mut().push(WinOp::EditStart {
+        key: (sid.to_string(), call_id.to_string()),
+        edit: InFlightEdit { agent: agent.map(str::to_string), paths: paths.to_vec(), opened_at: now },
+        now,
+    });
+}
+
+/// Finishes tracking an in-flight edit call for `(sid, call_id)`.
+/// When `failed` is true, also discards the `pre_edit` edit record for this call.
+pub fn end_edit(env: &Env, sid: &str, call_id: &str, failed: bool) {
+    env.win_ops.borrow_mut().push(WinOp::EditEnd { key: (sid.to_string(), call_id.to_string()), failed });
+}
+
+/// Clears all in-flight edit calls of `sid` for `agent` (`None` for the main agent).
+pub fn clear_edits(env: &Env, sid: &str, agent: Option<&str>) {
+    env.win_ops.borrow_mut().push(WinOp::ClearEdits { sid: sid.to_string(), agent: agent.map(str::to_string) });
+}
+
+/// Returns the resolved paths recorded when `(sid, call_id)` started editing.
+pub fn in_flight_edit_paths(env: &Env, sid: &str, call_id: &str) -> Vec<String> {
+    let key = (sid.to_string(), call_id.to_string());
+    let mut paths = env.d.windows().in_flight_edits.get(&key).map(|e| e.paths.clone()).unwrap_or_default();
+    for op in env.win_ops.borrow().iter() {
+        match op {
+            WinOp::EditStart { key: k, edit, .. } if *k == key => {
+                paths = edit.paths.clone();
+            }
+            WinOp::EditEnd { key: k, .. } if *k == key => {
+                paths.clear();
+            }
+            WinOp::ClearEdits { sid: s, .. } | WinOp::DropSession { sid: s } if s == sid => {
+                paths.clear();
+            }
+            _ => {}
+        }
+    }
+    paths
+}
+
+/// Starts tracking an in-flight `tcas commit` window for `sid` on `repo`.
+pub fn start_commit(
+    env: &Env,
+    sid: &str,
+    repo: &str,
+    ci: bool,
+    paths: &[String],
+    token: Option<&str>,
+    now: i64,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    env.win_ops.borrow_mut().push(WinOp::CommitStart {
+        commit: InFlightCommit {
+            sid: sid.to_string(),
+            repo: repo.to_string(),
+            ci,
+            paths: paths.to_vec(),
+            opened_at: now,
+            token: token.map(str::to_string),
+        },
+        now,
+    });
+}
+
+/// Marks a `tcas commit` (or hook-reported commit) finished for `sid` on `repo`.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_commit(
+    env: &Env,
+    sid: &str,
+    repo: &str,
+    ci: bool,
+    paths: &[String],
+    token: Option<&str>,
+    record_recent: bool,
+    now: i64,
+) {
+    env.win_ops.borrow_mut().push(WinOp::CommitDone {
+        sid: sid.to_string(),
+        repo: repo.to_string(),
+        ci,
+        paths: paths.to_vec(),
+        token: token.map(str::to_string),
+        record_recent,
+        now,
+    });
+}
+
+/// Cleans up an aborted or failed `tcas commit` window for `sid` on `repo`.
+#[allow(clippy::too_many_arguments)]
+pub fn abort_commit(
+    env: &Env,
+    sid: &str,
+    repo: &str,
+    ci: bool,
+    paths: &[String],
+    token: Option<&str>,
+    staged: bool,
+    now: i64,
+) {
+    env.win_ops.borrow_mut().push(WinOp::CommitAbort {
+        sid: sid.to_string(),
+        repo: repo.to_string(),
+        ci,
+        paths: paths.to_vec(),
+        token: token.map(str::to_string),
+        staged,
+        now,
+    });
 }
 
 /// Sessions other than `sid` whose Bash windows overlapped the time since
@@ -564,17 +883,125 @@ fn others_running(d: &Daemon, sid: &str, since: i64, now: i64, window_ms: i64) -
     out
 }
 
-fn edits_since(d: &Daemon, since: i64) -> Vec<(String, String)> {
-    d.windows().edits.iter().filter(|e| e.2 >= since).map(|e| (e.0.clone(), e.1.clone())).collect()
+fn edits_for_window(d: &Daemon, snap_seq: u64, now: i64) -> Vec<(String, String)> {
+    let w = d.windows();
+    let mut out: Vec<(String, String)> =
+        w.edits.iter().filter(|e| e.seq > snap_seq).map(|e| (e.sid.clone(), e.path.clone())).collect();
+    for ((sid, _), e) in &w.in_flight_edits {
+        if now.saturating_sub(e.opened_at) < IN_FLIGHT_EDIT_TTL_MS {
+            for p in &e.paths {
+                out.push((sid.clone(), p.clone()));
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CommitCoverage {
+    staging: bool,
+    landing: bool,
+}
+
+fn commit_coverage(
+    d: &Daemon,
+    holder: &str,
+    repo_abs: &str,
+    file_abs: &str,
+    ci: bool,
+    snap_seq: u64,
+    now: i64,
+) -> CommitCoverage {
+    let w = d.windows();
+    let mut cov = CommitCoverage::default();
+    for c in &w.in_flight_commits {
+        let cmp_ci = ci || c.ci;
+        if c.sid == holder
+            && now.saturating_sub(c.opened_at) < IN_FLIGHT_COMMIT_TTL_MS
+            && path_eq(&c.repo, repo_abs, cmp_ci)
+            && c.paths.iter().any(|p| path_eq(p, file_abs, cmp_ci))
+        {
+            cov.staging = true;
+            cov.landing = true;
+            return cov;
+        }
+    }
+    for c in &w.recent_commits {
+        let cmp_ci = ci || c.ci;
+        if c.sid == holder
+            && c.seq > snap_seq
+            && path_eq(&c.repo, repo_abs, cmp_ci)
+            && c.paths.iter().any(|p| path_eq(p, file_abs, cmp_ci))
+        {
+            cov.staging = true;
+            if c.kind == CommitActivity::Committed {
+                cov.landing = true;
+            }
+        }
+    }
+    cov
+}
+
+/// Whether `paths` (relative to checkout `b`) match an active `tcas commit`
+/// window belonging to a session other than `sid`.
+fn matches_other_in_flight_commit(env: &Env, sid: &str, ws: &Ws, b: &RepoSnap, paths: &[String]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let repo_abs = fsys::to_str(&b.abs);
+    let abs_paths: Vec<String> = paths.iter().map(|p| ws.abs(&b.root, &relpath::join(&b.dir, p))).collect();
+    let w = env.d.windows();
+    w.in_flight_commits.iter().any(|c| {
+        let cmp_ci = b.ci || c.ci;
+        c.sid != sid
+            && env.now.saturating_sub(c.opened_at) < IN_FLIGHT_COMMIT_TTL_MS
+            && path_eq(&c.repo, &repo_abs, cmp_ci)
+            && covers_all(&c.paths, &abs_paths, cmp_ci)
+    })
+}
+
+/// True when the observed diff is solely `git add -- <path>` flipping the
+/// index staging bit (`XY` becomes `X.` in porcelain v2) without altering the
+/// worktree file's size or modification time.
+fn is_staging_only_change(b_entry: Option<&(String, u64, i64)>, a_entry: Option<&(String, u64, i64)>) -> bool {
+    match (b_entry, a_entry) {
+        (Some((b_xy, b_size, b_mtime)), Some((a_xy, a_size, a_mtime))) => {
+            b_size == a_size
+                && b_mtime == a_mtime
+                && b_xy != a_xy
+                && matches!(a_xy.as_bytes(), [x, b'.'] if *x != b'.' && *x != b'?')
+        }
+        (Some((b_xy, 0, 0)), None) if b_xy == "AD" => true,
+        _ => false,
+    }
+}
+
+/// True when a previously dirty file disappeared from `git status` as `HEAD`
+/// advanced via another session's commit.
+fn is_commit_landing_change(
+    b_entry: Option<&(String, u64, i64)>,
+    a_entry: Option<&(String, u64, i64)>,
+    b_head: &Option<String>,
+    a_head: &Option<String>,
+) -> bool {
+    a_entry.is_none() && b_entry.is_some() && b_head != a_head
 }
 
 /// The paths a moved `HEAD` brought: each new commit's own paths, except
-/// commits another session reported; a reset or switch gives the whole
-/// difference. New commits nobody reported are processed as this
-/// session's (no git hooks).
-fn head_paths(env: &Env, sid: &str, ws: &Ws, b: &RepoSnap, a: &RepoSnap, out: &mut BTreeSet<String>) -> R<()> {
+/// commits another session reported or currently has in flight; a reset or
+/// switch gives the whole difference. New commits nobody reported are
+/// processed as this session's (no git hooks).
+fn head_paths(
+    env: &Env,
+    sid: &str,
+    ws: &Ws,
+    b: &RepoSnap,
+    a: &RepoSnap,
+    out: &mut BTreeSet<String>,
+    other_committed: &mut BTreeSet<String>,
+) -> R<()> {
     let git = &env.d.git;
-    let commit = |c: &str, out: &mut BTreeSet<String>| -> R<()> {
+    let commit = |c: &str, out: &mut BTreeSet<String>, other_committed: &mut BTreeSet<String>| -> R<()> {
         let seen: Option<Option<String>> = env
             .c
             .query_row(
@@ -585,9 +1012,16 @@ fn head_paths(env: &Env, sid: &str, ws: &Ws, b: &RepoSnap, a: &RepoSnap, out: &m
             .optional()?;
         let paths = git.commit_paths(&a.abs, c);
         match seen {
-            Some(by) if by.as_deref() != Some(sid) => return Ok(()),
+            Some(by) if by.as_deref() != Some(sid) => {
+                other_committed.extend(paths);
+                return Ok(());
+            }
             Some(_) => {}
             None => {
+                if matches_other_in_flight_commit(env, sid, ws, b, &paths) {
+                    other_committed.extend(paths);
+                    return Ok(());
+                }
                 crate::handlers::git::process_commit(env, ws, &b.root, &b.dir, c, &paths, Some(sid))?;
             }
         }
@@ -598,13 +1032,13 @@ fn head_paths(env: &Env, sid: &str, ws: &Ws, b: &RepoSnap, a: &RepoSnap, out: &m
         (Some(o), Some(n)) if o != n => {
             if git.rev_list(&a.abs, n, o).is_empty() {
                 for c in git.rev_list(&a.abs, o, n) {
-                    commit(&c, out)?;
+                    commit(&c, out, other_committed)?;
                 }
             } else {
                 out.extend(git.diff_names(&a.abs, o, n));
             }
         }
-        (None, Some(n)) => commit(n, out)?,
+        (None, Some(n)) => commit(n, out, other_committed)?,
         _ => {}
     }
     Ok(())
@@ -629,14 +1063,22 @@ fn reconcile(env: &Env, sid: &str, w: &Window, after: &[RepoSnap], rep: &mut Rep
         .map(|ws| tcas_sys::clock::secs_to_ms(ws.cfg.bash.background_window_secs))
         .unwrap_or(60_000);
     let running = others_running(env.d, sid, since, env.now, window_ms);
-    let mut edits = edits_since(env.d, since);
+    let mut edits = edits_for_window(env.d, w.snap_seq, env.now);
     for op in env.win_ops.borrow().iter() {
-        if let WinOp::Edited { sid: es, paths, now } = op
-            && *now >= since
-        {
-            for p in paths {
-                edits.push((es.clone(), p.clone()));
+        match op {
+            WinOp::Edited { sid: es, paths, .. } => {
+                for p in paths {
+                    edits.push((es.clone(), p.clone()));
+                }
             }
+            WinOp::EditStart { key: (es, _), edit, .. }
+                if env.now.saturating_sub(edit.opened_at) < IN_FLIGHT_EDIT_TTL_MS =>
+            {
+                for p in &edit.paths {
+                    edits.push((es.clone(), p.clone()));
+                }
+            }
+            _ => {}
         }
     }
     let v = Viewer::new(&env.cwd, env.now);
@@ -656,6 +1098,7 @@ fn reconcile(env: &Env, sid: &str, w: &Window, after: &[RepoSnap], rep: &mut Rep
         }
         let Some(ws) = env.world.ws(&b.ws) else { continue };
         let mut changed: BTreeSet<String> = BTreeSet::new();
+        let mut other_committed: BTreeSet<String> = BTreeSet::new();
         for (p, e) in &a.entries {
             if b.entries.get(p) != Some(e) {
                 changed.insert(p.clone());
@@ -667,7 +1110,7 @@ fn reconcile(env: &Env, sid: &str, w: &Window, after: &[RepoSnap], rep: &mut Rep
             }
         }
         if a.head != b.head {
-            head_paths(env, sid, ws, b, a, &mut changed)?;
+            head_paths(env, sid, ws, b, a, &mut changed, &mut other_committed)?;
         }
         // The branch, against what was last recorded: a change another
         // window already reported is not reported again.
@@ -699,6 +1142,7 @@ fn reconcile(env: &Env, sid: &str, w: &Window, after: &[RepoSnap], rep: &mut Rep
         if changed.len() > MAX_PATHS {
             env.event(Some(&b.ws), Some(sid), "bash.truncated", json!({ "repo": b.dir, "paths": changed.len() }))?;
         }
+        let repo_abs = fsys::to_str(&b.abs);
         let leases: Vec<LeaseRow> = store::leases_ws(env.c, &b.ws)?.into_iter().filter(|l| l.root == b.root).collect();
         for p in changed.iter().take(MAX_PATHS) {
             let rel = relpath::join(&b.dir, p);
@@ -719,8 +1163,18 @@ fn reconcile(env: &Env, sid: &str, w: &Window, after: &[RepoSnap], rep: &mut Rep
                     acquire.entry(b.ws.clone()).or_default().push(abs);
                 }
             } else if let Some(t) = covering.first().map(|l| l.session.clone()) {
-                let same = |e: &str| if b.ci { e.eq_ignore_ascii_case(&abs) } else { e == abs };
-                if edits.iter().any(|(s, e)| *s == t && same(e)) {
+                if edits.iter().any(|(s, e)| *s == t && path_eq(e, &abs, b.ci)) {
+                    continue;
+                }
+                let b_entry = b.entries.get(p);
+                let a_entry = a.entries.get(p);
+                let mut cov = commit_coverage(env.d, &t, &repo_abs, &abs, b.ci, w.snap_seq, env.now);
+                if other_committed.contains(p) {
+                    cov.landing = true;
+                }
+                if (cov.staging && is_staging_only_change(b_entry, a_entry))
+                    || (cov.landing && is_commit_landing_change(b_entry, a_entry, &b.head, &a.head))
+                {
                     continue;
                 }
                 if !rep.seen.insert((t.clone(), abs.clone())) {

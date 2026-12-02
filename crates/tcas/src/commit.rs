@@ -56,24 +56,32 @@ fn git_retry(dir: &Path, args: &[&str]) -> (bool, String, String) {
     r
 }
 
-fn commit_one(r: &CommitRepo, message: &str) -> Result<String, String> {
+struct CommitErr {
+    message: String,
+    staged: bool,
+}
+
+fn commit_one(r: &CommitRepo, message: &str) -> Result<String, CommitErr> {
     let dir = Path::new(&r.abs);
     let mut add: Vec<&str> = vec!["add", "--"];
     add.extend(r.paths.iter().map(String::as_str));
     let (ok, _, err) = git_retry(dir, &add);
     if !ok {
-        return Err(format!("git add failed: {}", err.trim()));
+        return Err(CommitErr { message: format!("git add failed: {}", err.trim()), staged: false });
     }
     let mut c: Vec<&str> = vec!["commit", "--only", "-q", "-m", message, "--"];
     c.extend(r.paths.iter().map(String::as_str));
     let (ok, out, err) = git_retry(dir, &c);
     if !ok {
         let why = [err.trim(), out.trim()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("\n");
-        return Err(if why.is_empty() { "git commit failed".into() } else { why });
+        return Err(CommitErr {
+            message: if why.is_empty() { "git commit failed".into() } else { why },
+            staged: true,
+        });
     }
     let (ok, h, _) = git(dir, &["rev-parse", "HEAD"]);
     if !ok {
-        return Err("committed, but HEAD cannot be read".into());
+        return Err(CommitErr { message: "committed, but HEAD cannot be read".into(), staged: true });
     }
     Ok(h.trim().to_string())
 }
@@ -88,16 +96,19 @@ pub fn run(x: &Ctx, message: &str, paths: Vec<String>) -> Result<i32, i32> {
     if message.trim().is_empty() {
         return Err(x.fail("bad_request", "a commit message is required: tcas commit -m \"…\""));
     }
-    let v = x.call("commit.prepare", json!({ "paths": paths }))?;
+    let token = format!("{}-{}", std::process::id(), tcas_sys::clock::now_ms());
+    let v = x.call("commit.prepare", json!({ "paths": paths, "token": token }))?;
     let plan: CommitPlan =
         serde_json::from_value(v).map_err(|e| x.fail("internal", &format!("tcasd sent an unexpected answer: {e}")))?;
 
     let mut made: Vec<Made> = Vec::new();
     let mut released: Vec<PathRef> = Vec::new();
     let mut still: Vec<PathRef> = Vec::new();
+    let mut abort_repos: Vec<serde_json::Value> = Vec::new();
     let mut failed = false;
     for r in &plan.repos {
         if failed {
+            abort_repos.push(json!({ "repo": r.abs, "paths": r.paths, "staged": false }));
             made.push(Made { repo: r.display.clone(), hash: None, shown: r.shown.clone(), error: Some("not committed (an earlier checkout failed)".into()) });
             continue;
         }
@@ -107,7 +118,10 @@ pub fn run(x: &Ctx, message: &str, paths: Vec<String>) -> Result<i32, i32> {
                 // reporting again is harmless (each commit counts once).
                 // The commit is made either way; a failure here only leaves
                 // the released leases unreported.
-                let d: CommitDone = match x.c.call("commit.done", json!({ "repo": r.abs, "hash": h, "paths": r.paths })) {
+                let d: CommitDone = match x.c.call(
+                    "commit.done",
+                    json!({ "repo": r.abs, "hash": h, "paths": r.paths, "token": token }),
+                ) {
                     Ok(resp) if resp.ok => resp.result.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
                     Ok(resp) => {
                         warn(x, &resp.error.map(|e| e.message).unwrap_or_default());
@@ -129,9 +143,13 @@ pub fn run(x: &Ctx, message: &str, paths: Vec<String>) -> Result<i32, i32> {
             }
             Err(e) => {
                 failed = true;
-                made.push(Made { repo: r.display.clone(), hash: None, shown: r.shown.clone(), error: Some(e) });
+                abort_repos.push(json!({ "repo": r.abs, "paths": r.paths, "staged": e.staged }));
+                made.push(Made { repo: r.display.clone(), hash: None, shown: r.shown.clone(), error: Some(e.message) });
             }
         }
+    }
+    if !abort_repos.is_empty() {
+        let _ = x.c.call("commit.abort", json!({ "repos": abort_repos, "token": token }));
     }
 
     if x.json {

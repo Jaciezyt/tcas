@@ -263,6 +263,24 @@ fn pre_commit(env: &Env, co: &Co, by: Option<&str>, a: &GitHookArgs) -> R<Value>
 /// released, its explicit ones remember the commit, and leases left behind
 /// on paths now clean are released. Each commit is processed once.
 pub fn process_commit(env: &Env, ws: &Ws, root: &str, dir: &str, hash: &str, paths: &[String], by: Option<&str>) -> R<CommitDone> {
+    process_commit_inner(env, ws, root, dir, hash, paths, by, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_commit_inner(
+    env: &Env,
+    ws: &Ws,
+    root: &str,
+    dir: &str,
+    hash: &str,
+    paths: &[String],
+    by: Option<&str>,
+    token: Option<&str>,
+) -> R<CommitDone> {
+    let ci = ws.ci(root);
+    let repo_abs = ws.repo_abs(root, dir);
+    let repo_abs_s = fsys::to_str(&repo_abs);
+    let abs_paths: Vec<String> = paths.iter().map(|p| ws.abs(root, &relpath::join(dir, p))).collect();
     let seen: Option<String> =
         // The same hash can be made in two checkouts (identical trees,
         // parents and times), so a commit counts once per checkout.
@@ -274,12 +292,13 @@ pub fn process_commit(env: &Env, ws: &Ws, root: &str, dir: &str, hash: &str, pat
             )
             .optional()?;
     if let Some(r) = seen {
+        if let Some(committer) = by {
+            reconcile::finish_commit(env, committer, &repo_abs_s, ci, &abs_paths, token, false, env.now);
+        }
         let mut done: CommitDone = serde_json::from_str(&r).unwrap_or_default();
         done.still_held = still_held(env, ws, by)?;
         return Ok(done);
     }
-    let ci = ws.ci(root);
-    let repo_abs = ws.repo_abs(root, dir);
     let dirty = if paths.is_empty() { Default::default() } else { env.d.git.dirty(&repo_abs, paths, ci) };
     let clean: BTreeSet<String> = paths
         .iter()
@@ -344,6 +363,9 @@ pub fn process_commit(env: &Env, ws: &Ws, root: &str, dir: &str, hash: &str, pat
         "INSERT OR REPLACE INTO commit_seen(hash, workspace, root, repo, by, at, result) VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![hash, ws.row.id, root, dir, by, env.now, serde_json::to_string(&done).unwrap()],
     )?;
+    if let Some(committer) = by {
+        reconcile::finish_commit(env, committer, &repo_abs_s, ci, &abs_paths, token, true, env.now);
+    }
     Ok(CommitDone { still_held: still_held(env, ws, by)?, ..done })
 }
 
@@ -369,6 +391,7 @@ fn still_held(env: &Env, ws: &Ws, by: Option<&str>) -> R<Vec<PathRef>> {
 #[serde(default)]
 struct PrepareArgs {
     paths: Vec<String>,
+    token: Option<String>,
 }
 
 /// `commit.prepare`: the session's changed files, grouped by checkout.
@@ -482,9 +505,12 @@ pub fn prepare(env: &mut Env, req: &Request) -> R<Value> {
                 )?;
             }
         }
+        let abs_s = fsys::to_str(&abs);
+        let commit_abs_paths: Vec<String> = paths.iter().map(|r| ws.abs(&root, &relpath::join(&dir, r))).collect();
+        reconcile::start_commit(env, &sid, &abs_s, ci, &commit_abs_paths, a.token.as_deref(), env.now);
         plan.repos.push(CommitRepo {
             display: reconcile::repo_shown(ws, &root, &dir),
-            abs: fsys::to_str(&abs),
+            abs: abs_s,
             paths,
             shown,
             hooks: githooks::installed(&env.d.git, &env.d.home, &abs),
@@ -501,6 +527,7 @@ struct DoneArgs {
     repo: String,
     hash: String,
     paths: Vec<String>,
+    token: Option<String>,
 }
 
 /// `commit.done`: `tcas commit` reports a commit it made (the post-commit
@@ -513,8 +540,42 @@ pub fn done(env: &mut Env, req: &Request) -> R<Value> {
     };
     let ws = co.ws.clone();
     let by = env.caller.session().map(str::to_string);
-    let d = process_commit(env, &ws, &co.root, &co.dir, &a.hash, &a.paths, by.as_deref())?;
+    let d = process_commit_inner(env, &ws, &co.root, &co.dir, &a.hash, &a.paths, by.as_deref(), a.token.as_deref())?;
     Ok(serde_json::to_value(d).unwrap())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AbortRepoArgs {
+    repo: String,
+    paths: Vec<String>,
+    staged: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AbortArgs {
+    repos: Vec<AbortRepoArgs>,
+    token: Option<String>,
+}
+
+/// `commit.abort`: `tcas commit` reports checkouts that failed or were skipped
+/// so their in-flight commit windows are cleared promptly.
+pub fn abort(env: &mut Env, req: &Request) -> R<Value> {
+    let sid = env.caller.require_session("tcas commit")?.to_string();
+    let a: AbortArgs = args(req)?;
+    for ar in a.repos {
+        let repo = canonical(&ar.repo);
+        if let Some(co) = checkout_at(env, &repo) {
+            let repo_abs = fsys::to_str(&co.abs);
+            let abs_paths: Vec<String> =
+                ar.paths.iter().map(|p| co.ws.abs(&co.root, &relpath::join(&co.dir, p))).collect();
+            reconcile::abort_commit(env, &sid, &repo_abs, co.ci, &abs_paths, a.token.as_deref(), ar.staged, env.now);
+        } else {
+            reconcile::abort_commit(env, &sid, &repo, false, &[], a.token.as_deref(), false, env.now);
+        }
+    }
+    Ok(json!({ "ok": true }))
 }
 
 // ---------------------------------------------------------------------------

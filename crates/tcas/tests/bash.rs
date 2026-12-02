@@ -999,3 +999,248 @@ fn uncommitted_leases_stay_after_the_turn() {
     let _ = w.kill();
     let _ = w.wait();
 }
+
+// ---------------------------------------------------------------------------
+// Concurrent edit flush and `tcas commit` staging races
+
+#[test]
+fn edit_flush_window_concurrent_bash_no_false_overreach() {
+    use serde_json::json;
+
+    let t = T::new();
+    let app = app(&t);
+    let (a, b) = (S::at(&t, A, &app), S::at(&t, B, &app));
+    a.start("startup");
+    b.start("startup");
+
+    // 1. B pre_edit -> A bash open -> B writes disk -> B post_edit -> A bash close: zero false overreach.
+    let e1_id = b.call_id();
+    let e1_path = app.join("a.txt");
+    let e1_in = json!({ "file_path": e1_path, "content": "B after snap\n" });
+    assert!(
+        !b.hook(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Write",
+            "tool_use_id": e1_id,
+            "tool_input": e1_in
+        }))
+        .denied()
+    );
+
+    let b1_id = a.call_id();
+    let b1_in = json!({ "command": "true", "description": "read-only" });
+    assert!(
+        !a.hook(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": b1_id,
+            "tool_input": b1_in
+        }))
+        .denied()
+    );
+
+    std::fs::write(&e1_path, "B after snap\n").unwrap();
+    b.hook(json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Write",
+        "tool_use_id": e1_id,
+        "tool_input": e1_in,
+        "tool_response": { "type": "update", "filePath": e1_path }
+    }));
+
+    let post_b1 = a.hook(json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_use_id": b1_id,
+        "tool_input": b1_in,
+        "tool_response": { "stdout": "", "stderr": "", "interrupted": false }
+    }));
+    assert!(post_b1.context().is_empty(), "unexpected context: {}", post_b1.context());
+    assert!(!has_event(&t, "bash.overreach", |_| true), "{:?}", events(&t));
+
+    // 2. B pre_edit -> A bash open -> B writes disk -> A bash close BEFORE B post_edit: zero false overreach.
+    let e2_id = b.call_id();
+    let e2_path = app.join("b.txt");
+    let e2_in = json!({ "file_path": e2_path, "content": "B in flight\n" });
+    assert!(
+        !b.hook(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Write",
+            "tool_use_id": e2_id,
+            "tool_input": e2_in
+        }))
+        .denied()
+    );
+
+    let b2_id = a.call_id();
+    let b2_in = json!({ "command": "true", "description": "read-only" });
+    assert!(
+        !a.hook(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": b2_id,
+            "tool_input": b2_in
+        }))
+        .denied()
+    );
+
+    std::fs::write(&e2_path, "B in flight\n").unwrap();
+
+    let post_b2 = a.hook(json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_use_id": b2_id,
+        "tool_input": b2_in,
+        "tool_response": { "stdout": "", "stderr": "", "interrupted": false }
+    }));
+    assert!(post_b2.context().is_empty(), "unexpected context: {}", post_b2.context());
+    assert!(!has_event(&t, "bash.overreach", |_| true), "{:?}", events(&t));
+
+    b.hook(json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Write",
+        "tool_use_id": e2_id,
+        "tool_input": e2_in,
+        "tool_response": { "type": "update", "filePath": e2_path }
+    }));
+
+    // 3. Real overreach after B's edit has completed still reports bash.overreach.
+    let r = a.bash("echo tampered > b.txt");
+    assert!(r.context().contains("changed files that other sessions hold"), "{}", r.context());
+    assert!(r.context().contains("b.txt"), "{}", r.context());
+    assert!(has_event(&t, "bash.overreach", |e| e["payload"]["paths"] == json!(["b.txt"])));
+}
+
+#[test]
+fn tcas_commit_in_flight_staging_and_cross_repo_protection() {
+    use serde_json::json;
+
+    let t = T::new();
+    two_repos(&t);
+    let (api, web) = (t.proj.join("api"), t.proj.join("web"));
+    for r in [&api, &web] {
+        no_sign(r);
+    }
+
+    let a = S::at(&t, A, &web);
+    let b = S::at(&t, B, &api);
+    a.start("startup");
+    b.start("startup");
+
+    // B holds an explicit directory lease in `api/src/` and edits two files before A opens Bash.
+    assert_eq!(b.tcas(&["lease", "acquire", "src/", "--brief", "api changes"]).code, 0);
+    // Deliver B's brief broadcast notice to A before opening the test Bash windows.
+    a.post_other();
+    assert!(!b.edit(&api.join("src/app.ts"), "export const v = 1;\n").denied());
+    assert!(!b.edit(&api.join("src/auth/session.ts"), "export const s = 1;\n").denied());
+
+    // Pause B's `git commit` inside api's own pre-commit hook right AFTER `tcas commit`
+    // has run `git add` (so XY is flipped to staged while HEAD has not moved yet).
+    let ready = t.root.join("pre-commit-ready");
+    let release = t.root.join("pre-commit-release");
+    let hook = api.join(".git/hooks/pre-commit");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.05; done\nexit 0\n",
+            ready.display(),
+            release.display()
+        ),
+    )
+    .unwrap();
+    std::process::Command::new("chmod").args(["+x"]).arg(&hook).status().unwrap();
+
+    // 1. A opens a read-only Bash in `web/` (snapshots both `api/` and `web/`).
+    let b1_id = a.call_id();
+    let b1_in = json!({ "command": "true", "description": "web check" });
+    assert!(
+        !a.hook(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": b1_id,
+            "tool_input": b1_in
+        }))
+        .denied()
+    );
+
+    // B runs `tcas commit` on `src/app.ts`; wait until `git add` finished and pre-commit paused.
+    let commit_child = b.spawn_tcas(&["commit", "-m", "commit app", "src/app.ts"]);
+    t.until("B pre-commit barrier reached", || ready.exists());
+
+    // Close A's Bash RIGHT inside the `git add` -> `git commit` window: zero false overreach.
+    let post_b1 = a.hook(json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_use_id": b1_id,
+        "tool_input": b1_in,
+        "tool_response": { "stdout": "", "stderr": "", "interrupted": false }
+    }));
+    assert!(post_b1.context().is_empty(), "staging window caused false overreach: {}", post_b1.context());
+    assert!(!has_event(&t, "bash.overreach", |_| true), "{:?}", events(&t));
+
+    // 2. Open a second Bash in `web/` while B finishes `git commit` + `commit.done`.
+    let b2_id = a.call_id();
+    let b2_in = json!({ "command": "true", "description": "web check 2" });
+    assert!(
+        !a.hook(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": b2_id,
+            "tool_input": b2_in
+        }))
+        .denied()
+    );
+    std::fs::write(&release, "go\n").unwrap();
+    let commit_res = finish(commit_child);
+    assert_eq!(commit_res.code, 0, "{}\n{}", commit_res.out, commit_res.err);
+    assert_eq!(head_files(&api), ["src/app.ts"]);
+
+    let post_b2 = a.hook(json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_use_id": b2_id,
+        "tool_input": b2_in,
+        "tool_response": { "stdout": "", "stderr": "", "interrupted": false }
+    }));
+    assert!(post_b2.context().is_empty(), "commit landing caused false overreach: {}", post_b2.context());
+    assert!(!has_event(&t, "bash.overreach", |_| true), "{:?}", events(&t));
+
+    // 3. Failing pre-commit leaves `src/auth/session.ts` staged; `tcas commit` aborts cleanly
+    // and A closing its concurrent Bash still gets zero false overreach.
+    std::fs::write(&hook, "#!/bin/sh\necho 'lint failed' >&2\nexit 1\n").unwrap();
+    let b3_id = a.call_id();
+    let b3_in = json!({ "command": "true", "description": "web check 3" });
+    assert!(
+        !a.hook(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": b3_id,
+            "tool_input": b3_in
+        }))
+        .denied()
+    );
+    let failed_commit = b.tcas(&["commit", "-m", "will fail", "src/auth/session.ts"]);
+    assert_eq!(failed_commit.code, 1, "{}\n{}", failed_commit.out, failed_commit.err);
+    let post_b3 = a.hook(json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_use_id": b3_id,
+        "tool_input": b3_in,
+        "tool_response": { "stdout": "", "stderr": "", "interrupted": false }
+    }));
+    assert!(post_b3.context().is_empty(), "aborted commit staging caused false overreach: {}", post_b3.context());
+    assert!(!has_event(&t, "bash.overreach", |_| true), "{:?}", events(&t));
+
+    // 4. Cross-repo protection stays intact: A running Bash from `web/` writing into B's
+    // leased file in `api/` MUST trigger `bash.overreach`, and unheld writes in `api/`
+    // still acquire a bash lease for A.
+    let over = a.bash("echo evil >> ../api/src/auth/session.ts && echo new > ../api/new_cross.ts");
+    assert!(over.context().contains("changed files that other sessions hold"), "{}", over.context());
+    assert!(over.context().contains("api/src/auth/session.ts"), "{}", over.context());
+    assert!(has_event(&t, "bash.overreach", |e| e["payload"]["paths"] == json!(["api/src/auth/session.ts"])));
+    assert!(
+        held_by(&t, A).contains(&("api/new_cross.ts".into(), "bash".into())),
+        "cross-repo bash write must still be tracked: {:?}",
+        leases(&t)
+    );
+}

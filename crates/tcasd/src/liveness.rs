@@ -122,6 +122,7 @@ pub fn check_with_handoff_ms(d: &'static Daemon, clear_handoff_ms: i64) {
         handlers::notify_freed(d, freed);
     }
     let now = tcas_sys::clock::now_ms();
+    crate::reconcile::prune(d, now);
     let retention = tcas_sys::clock::days_to_ms(d.global().cfg.daemon.event_retention_days);
     let conn = d.db();
     let handoff_cutoff = now.saturating_sub(clear_handoff_ms);

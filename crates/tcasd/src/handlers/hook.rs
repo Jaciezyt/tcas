@@ -439,6 +439,7 @@ fn stop(env: &mut Env, sid: &str, h: &HookRequest) -> R<HookResponse> {
             "DELETE FROM open_call WHERE session=?1 AND agent IS NULL AND kind='edit' AND background_id IS NULL",
             [sid],
         )?;
+        reconcile::clear_edits(env, sid, None);
         env.c.execute(
             "UPDATE open_call SET background_id=call_id WHERE session=?1 AND agent IS NULL AND kind='bash' AND background_id IS NULL",
             [sid],
@@ -449,6 +450,7 @@ fn stop(env: &mut Env, sid: &str, h: &HookRequest) -> R<HookResponse> {
         let mut said = reconcile::close_foreground(env, sid, None, &mut rep)?;
         said.extend(reconcile::close_background(env, sid, h.background_running.as_deref(), &mut rep)?);
         env.c.execute("DELETE FROM open_call WHERE session=?1 AND agent IS NULL AND background_id IS NULL", [sid])?;
+        reconcile::clear_edits(env, sid, None);
         queue_hints(env, sid, said)?;
     }
     env.c.execute(
@@ -463,6 +465,7 @@ fn agent_stop(env: &mut Env, sid: &str, h: &HookRequest) -> R<HookResponse> {
         let mut rep = reconcile::Reported::default();
         let said = reconcile::close_foreground(env, sid, Some(a), &mut rep)?;
         env.c.execute("DELETE FROM open_call WHERE session=?1 AND agent=?2 AND background_id IS NULL", params![sid, a])?;
+        reconcile::clear_edits(env, sid, Some(a));
         queue_hints(env, sid, said)?;
     }
     Ok(HookResponse::default())
@@ -689,7 +692,7 @@ fn pre_edit(env: &mut Env, sid: &str, h: &HookRequest, t: &HookTool) -> R<HookRe
          VALUES(?1,?2,?3,'edit',?4,NULL,?5)",
         params![sid, h.agent, t.call_id, serde_json::to_string(&all_inputs).unwrap(), env.now],
     )?;
-    reconcile::edited(env, sid, &all_inputs, env.now);
+    reconcile::start_edit(env, sid, h.agent.as_deref(), &t.call_id, &all_inputs, env.now);
     for (ws_id, foreign) in foreign_notices {
         env.notice(sid, "edit.foreign_changes", json!({ "workspace": ws_id, "paths": foreign }))?;
     }
@@ -718,10 +721,27 @@ fn post_tool(env: &mut Env, sid: &str, h: &HookRequest) -> R<HookResponse> {
             }
         }
         match t.kind.as_str() {
-            "edit" if !t.failed => {
-                engine::mark_edited(env, sid, &t.paths, "edit")?;
-                extra.extend(outside(env, sid, t)?);
-                extra.extend(suggest_acquire(env, sid, t)?);
+            "edit" => {
+                let mut edited_paths = if t.failed {
+                    Vec::new()
+                } else {
+                    reconcile::in_flight_edit_paths(env, sid, &t.call_id)
+                };
+                reconcile::end_edit(env, sid, &t.call_id, t.failed);
+                if !t.failed {
+                    for p in &t.paths {
+                        let r = env.resolve(p);
+                        if r.managed.is_some() && !edited_paths.contains(&r.abs) {
+                            edited_paths.push(r.abs);
+                        }
+                    }
+                    if !edited_paths.is_empty() {
+                        reconcile::edited(env, sid, &edited_paths, env.now);
+                    }
+                    engine::mark_edited(env, sid, &t.paths, "edit")?;
+                    extra.extend(outside(env, sid, t)?);
+                    extra.extend(suggest_acquire(env, sid, t)?);
+                }
             }
             "read" => {
                 touch(env, sid, &t.paths)?;
