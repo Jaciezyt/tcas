@@ -306,7 +306,11 @@ pub fn process_commit(env: &Env, ws: &Ws, root: &str, dir: &str, hash: &str, pat
         }
         let is_clean = clean.contains(&l.path_key);
         if mine {
-            if is_clean && (l.source.is_implicit() || l.source == tcas_core::lease::Source::Wait) {
+            if is_clean
+                && (l.source.is_implicit()
+                    || l.source == tcas_core::lease::Source::Wait
+                    || l.state == LeaseState::Orphaned)
+            {
                 engine::release_with_commit(env, &l, "commit", by, Some(hash))?;
                 released.push(ws.path_ref(&l.root, &l.path, false));
             } else {

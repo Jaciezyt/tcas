@@ -730,3 +730,391 @@ fn fail_closed_hooks_bg_windows_and_commit_git_env_cleanup() {
 
     std::fs::set_permissions(&t.home, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+/// Task #153 (B1):
+/// - A descendant of registered session A trying to pass `TCAS_SESSION=session_B`
+///   for `commit` or `lease` operations is still refused (`belongs to another process`),
+///   even after A or B ends.
+/// - A non-session outer orchestrator process (simulating parent `atcd` whose ancestors
+///   match no registered session) may explicitly pass `TCAS_SESSION=codex:<sid>` to run
+///   `tcas commit -m ...` and `tcas lease release --all` both while `codex:<sid>` is live
+///   and after `SessionEnd` (with either a live, exited, or absent PID), clearing all
+///   leases without resurrecting ended sessions into permanent `active` state.
+#[test]
+fn orchestrator_proxy_commit_and_release_while_blocking_cross_session_impersonation() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let t = T::new();
+    std::fs::write(
+        t.home.join("config.toml"),
+        "[daemon]\nliveness_interval_secs = 1\n[exempt]\nbuiltin = false\n",
+    )
+    .unwrap();
+    let app = one_repo(&t);
+    no_sign(&app);
+
+    let codex_hook = |pid: u32, raw_id: &str, mut payload: Value| -> Value {
+        payload["session_id"] = json!(raw_id);
+        payload["cwd"] = json!(&app);
+        payload["transcript_path"] = Value::Null;
+        let mut c = Command::new(TCAS);
+        c.args(["hook", "codex"])
+            .current_dir(&app)
+            .env("TCAS_HOME", &t.home)
+            .env("TCAS_HOOK_PID", pid.to_string())
+            .env_remove("TCAS_SESSION")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("ANTIGRAVITY_AGENT")
+            .env_remove("CODEX_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CODEX_SANDBOX")
+            .env_remove("CODEX_CI")
+            .env_remove("CODEX_HOME")
+            .env_remove("TCAS_DISABLE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut ch = c.spawn().unwrap();
+        ch.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+        let o = ch.wait_with_output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "codex hook failed: {}", String::from_utf8_lossy(&o.stderr));
+        let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if out.is_empty() { Value::Null } else { serde_json::from_str(&out).unwrap() }
+    };
+
+    let run_orchestrator = |sid: &str, args: &[&str]| -> Run {
+        let o = t
+            .cmd(Some(sid), args)
+            .current_dir(&app)
+            .env("PATH", path_with_tcas())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        Run {
+            code: o.status.code().unwrap_or(-1),
+            out: String::from_utf8_lossy(&o.stdout).into_owned(),
+            err: String::from_utf8_lossy(&o.stderr).into_owned(),
+        }
+    };
+
+    let session_row_all = |sid: &str| -> Value {
+        t.ok(None, &["--json", "session", "list", "--all"])
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == sid)
+            .unwrap_or_else(|| panic!("session {sid} missing from session list --all"))
+            .clone()
+    };
+
+    // 1. Session A (Claude) and Session B (Codex, live worker under a separate harness proc).
+    let a = S::at(&t, "aaaa1111-atcd", &app);
+    a.start("startup");
+
+    let (mut codex_live_proc, codex_live_runner) = spawn_harness_proc(&t.root);
+    let live_raw = "019c1111-live-worker";
+    let live_sid = format!("codex:{live_raw}");
+    codex_hook(
+        codex_live_proc.id(),
+        live_raw,
+        json!({ "hook_event_name": "SessionStart", "source": "startup" }),
+    );
+    let live_acq = codex_live_runner.run_job(&JobSpec {
+        cwd: &app,
+        prog: TCAS,
+        args: &["lease", "acquire", "src/auth/", "a.txt", "--brief", "Codex live worker"],
+        env_set: &[("TCAS_HOME", t.home.to_str().unwrap()), ("CODEX_SESSION_ID", live_raw)],
+        env_unset: &["TCAS_SESSION", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"],
+        stdin_bytes: b"",
+    });
+    assert_eq!(live_acq.code, 0, "{}\n{}", live_acq.out, live_acq.err);
+
+    // Codex live worker edits `a.txt` (explicit lease) and `src/auth/x.ts` (implicit under dir lease).
+    let live_patch = "\
+*** Begin Patch
+*** Update File: a.txt
+@@
+-a
++a-from-codex-live
+*** Update File: src/auth/x.ts
+@@
+-x
++x-from-codex-live
+*** End Patch";
+    let pre_live = codex_hook(
+        codex_live_proc.id(),
+        live_raw,
+        json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "apply_patch",
+            "tool_use_id": "call_live_1",
+            "tool_input": { "command": live_patch }
+        }),
+    );
+    assert!(pre_live.is_null(), "expected allow for codex live patch: {pre_live}");
+    std::fs::write(app.join("a.txt"), "a-from-codex-live\n").unwrap();
+    std::fs::write(app.join("src/auth/x.ts"), "x-from-codex-live\n").unwrap();
+    codex_hook(
+        codex_live_proc.id(),
+        live_raw,
+        json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "apply_patch",
+            "tool_use_id": "call_live_1",
+            "tool_input": { "command": live_patch },
+            "tool_response": "Success."
+        }),
+    );
+    codex_hook(
+        codex_live_proc.id(),
+        live_raw,
+        json!({
+            "hook_event_name": "Stop",
+            "stop_hook_active": false,
+            "last_assistant_message": "Done."
+        }),
+    );
+    assert_eq!(session_row_all(&live_sid)["state"], "idle");
+
+    // 2. Cross-session impersonation from Session A's descendant process MUST still be refused!
+    for spoof_args in [
+        &["commit", "-m", "steal live"][..],
+        &["lease", "release", "--all"][..],
+        &["lease", "release", "a.txt"][..],
+        &["lease", "acquire", "b.txt"][..],
+    ] {
+        let r = a.tcas_env(spoof_args, &[("TCAS_SESSION", live_sid.as_str())]);
+        assert_ne!(r.code, 0, "spoofed {spoof_args:?} must fail: {}", r.out);
+        assert!(
+            r.err.contains("belongs to another process; a session may not act as another session"),
+            "unexpected error for {spoof_args:?}: {}",
+            r.err
+        );
+    }
+    assert!(leases(&t).iter().any(|l| l.0 == live_sid && l.1 == "a.txt"));
+
+    // Even after Session A is ended while its harness process is still alive, A must NOT impersonate B.
+    let end_a = t.cmd(None, &["session", "end", &a.sid()]).current_dir(&app).output().unwrap();
+    assert!(end_a.status.success());
+    let spoof_after_a_end = a.tcas_env(&["lease", "release", "--all"], &[("TCAS_SESSION", live_sid.as_str())]);
+    assert_ne!(spoof_after_a_end.code, 0);
+    assert!(
+        spoof_after_a_end.err.contains("belongs to another process"),
+        "{}",
+        spoof_after_a_end.err
+    );
+
+    // 3. Outer non-session orchestrator (`atcd`) commits & releases leases for LIVE `codex:<sid>`!
+    let live_cm = run_orchestrator(&live_sid, &["commit", "-m", "feat: orchestrator live commit"]);
+    assert_eq!(live_cm.code, 0, "orchestrator live commit failed:\n{}\n{}", live_cm.out, live_cm.err);
+    assert_eq!(git_text(&app, &["log", "-1", "--format=%s"]).trim(), "feat: orchestrator live commit");
+    assert!(git_text(&app, &["status", "--porcelain"]).trim().is_empty());
+    // Implicit lease (`src/auth/x.ts`) released by commit; explicit leases (`a.txt`, `src/auth/`) remain until release.
+    assert!(!leases(&t).iter().any(|l| l.0 == live_sid && l.1 == "src/auth/x.ts"));
+    assert!(leases(&t).iter().any(|l| l.0 == live_sid && l.1 == "src/auth/"));
+    // External proxy must not flip `idle` worker back to `active`.
+    assert_eq!(session_row_all(&live_sid)["state"], "idle");
+
+    let live_rel = run_orchestrator(&live_sid, &["lease", "release", "--all"]);
+    assert_eq!(live_rel.code, 0, "orchestrator live release failed:\n{}\n{}", live_rel.out, live_rel.err);
+    assert!(
+        !leases(&t).iter().any(|l| l.0 == live_sid),
+        "all live worker leases must be cleared: {:?}",
+        leases(&t)
+    );
+    assert_eq!(session_row_all(&live_sid)["state"], "idle");
+
+    codex_live_runner.close_stdin();
+    let _ = codex_live_proc.kill();
+    let _ = codex_live_proc.wait();
+
+    // 4. Outer non-session orchestrator (`atcd`) commits & releases AFTER `SessionEnd` and worker exit!
+    let (mut codex_ended_proc, codex_ended_runner) = spawn_harness_proc(&t.root);
+    let ended_raw = "019c2222-ended-worker";
+    let ended_sid = format!("codex:{ended_raw}");
+    codex_hook(
+        codex_ended_proc.id(),
+        ended_raw,
+        json!({ "hook_event_name": "SessionStart", "source": "startup" }),
+    );
+    let ended_acq = codex_ended_runner.run_job(&JobSpec {
+        cwd: &app,
+        prog: TCAS,
+        args: &["lease", "acquire", "src/util/", "b.txt", "--brief", "Codex ended worker"],
+        env_set: &[("TCAS_HOME", t.home.to_str().unwrap()), ("CODEX_SESSION_ID", ended_raw)],
+        env_unset: &["TCAS_SESSION", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"],
+        stdin_bytes: b"",
+    });
+    assert_eq!(ended_acq.code, 0, "{}\n{}", ended_acq.out, ended_acq.err);
+
+    let ended_patch = "\
+*** Begin Patch
+*** Update File: b.txt
+@@
+-b
++b-from-codex-ended
+*** Update File: src/util/z.ts
+@@
+-z
++z-from-codex-ended
+*** End Patch";
+    let pre_ended = codex_hook(
+        codex_ended_proc.id(),
+        ended_raw,
+        json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "apply_patch",
+            "tool_use_id": "call_ended_1",
+            "tool_input": { "command": ended_patch }
+        }),
+    );
+    assert!(pre_ended.is_null(), "expected allow for codex ended patch: {pre_ended}");
+    std::fs::write(app.join("b.txt"), "b-from-codex-ended\n").unwrap();
+    std::fs::write(app.join("src/util/z.ts"), "z-from-codex-ended\n").unwrap();
+    codex_hook(
+        codex_ended_proc.id(),
+        ended_raw,
+        json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "apply_patch",
+            "tool_use_id": "call_ended_1",
+            "tool_input": { "command": ended_patch },
+            "tool_response": "Success."
+        }),
+    );
+
+    // Worker fires `SessionEnd` and exits -> dir lease released, dirty files become orphaned, session is `ended`.
+    codex_hook(
+        codex_ended_proc.id(),
+        ended_raw,
+        json!({ "hook_event_name": "SessionEnd", "reason": "exit" }),
+    );
+    codex_ended_runner.close_stdin();
+    let _ = codex_ended_proc.kill();
+    let _ = codex_ended_proc.wait();
+
+    assert_eq!(session_row_all(&ended_sid)["state"], "ended");
+    assert!(leases(&t).iter().any(|l| l.0 == ended_sid && l.1 == "b.txt" && l.3 == "orphaned"));
+    assert!(leases(&t).iter().any(|l| l.0 == ended_sid && l.1 == "src/util/z.ts" && l.3 == "orphaned"));
+
+    // Another session's descendant still cannot impersonate the ended Codex session.
+    let spoof_ended = a.tcas_env(&["commit", "-m", "steal ended"], &[("TCAS_SESSION", ended_sid.as_str())]);
+    assert_ne!(spoof_ended.code, 0);
+    assert!(spoof_ended.err.contains("belongs to another process"), "{}", spoof_ended.err);
+
+    // Outer orchestrator commits & releases all leases for the ended Codex session!
+    let ended_cm = run_orchestrator(&ended_sid, &["commit", "-m", "feat: orchestrator post-end commit"]);
+    assert_eq!(ended_cm.code, 0, "orchestrator post-end commit failed:\n{}\n{}", ended_cm.out, ended_cm.err);
+    assert_eq!(git_text(&app, &["log", "-1", "--format=%s"]).trim(), "feat: orchestrator post-end commit");
+    assert!(git_text(&app, &["status", "--porcelain"]).trim().is_empty());
+
+    let ended_rel = run_orchestrator(&ended_sid, &["lease", "release", "--all"]);
+    assert_eq!(ended_rel.code, 0, "orchestrator post-end release failed:\n{}\n{}", ended_rel.out, ended_rel.err);
+    assert!(
+        !leases(&t).iter().any(|l| l.0 == ended_sid),
+        "all ended worker leases must be cleared: {:?}",
+        leases(&t)
+    );
+
+    // Verify ended session was NOT resurrected to `active` and stays `ended` across liveness ticks.
+    let row_after = session_row_all(&ended_sid);
+    assert_eq!(row_after["state"], "ended", "ended session must not resurrect: {row_after}");
+    assert!(row_after["ended_at"].is_i64(), "ended_at must stay recorded: {row_after}");
+    assert_eq!(row_after["leases"], 0);
+    let default_sessions = t.ok(None, &["--json", "session", "list"]).json();
+    assert!(
+        !default_sessions.as_array().unwrap().iter().any(|s| s["id"] == ended_sid),
+        "clean ended session must not appear as active in default session list: {default_sessions}"
+    );
+    assert!(
+        !events(&t).iter().any(|e| e["session"] == ended_sid && e["type"] == "session.resumed"),
+        "orchestrator cleanup must not emit session.resumed"
+    );
+
+    // External proxy attempting `lease acquire` on an ended session is refused without resurrecting it.
+    let acq_ended = run_orchestrator(&ended_sid, &["lease", "acquire", "a.txt"]);
+    assert_ne!(acq_ended.code, 0);
+    assert!(acq_ended.err.contains("has ended"), "{}", acq_ended.err);
+    assert_eq!(session_row_all(&ended_sid)["state"], "ended");
+
+    // 5. Ended session with `pid == None` (pre-leased by orchestrator, never got hook PID, then ended)
+    // and `/clear`-ended session (leaving an active dir lease + orphaned dirty file) both clean up cleanly.
+    let nopid_sid = "codex:019c3333-nopid-ended";
+    assert_eq!(run_orchestrator(nopid_sid, &["lease", "acquire", "a.txt", "--brief", "pre-leased"]).code, 0);
+    std::fs::write(app.join("a.txt"), "a-nopid-dirty\n").unwrap();
+    assert!(t.cmd(None, &["session", "end", nopid_sid]).current_dir(&app).output().unwrap().status.success());
+    assert_eq!(session_row_all(nopid_sid)["state"], "ended");
+
+    let nopid_cm = run_orchestrator(nopid_sid, &["commit", "-m", "feat: nopid post-end commit"]);
+    assert_eq!(nopid_cm.code, 0, "{}\n{}", nopid_cm.out, nopid_cm.err);
+    let nopid_rel = run_orchestrator(nopid_sid, &["lease", "release", "--all"]);
+    assert_eq!(nopid_rel.code, 0, "{}\n{}", nopid_rel.out, nopid_rel.err);
+    assert!(!leases(&t).iter().any(|l| l.0 == nopid_sid));
+    assert_eq!(session_row_all(nopid_sid)["state"], "ended");
+
+    let (mut codex_clear_proc, codex_clear_runner) = spawn_harness_proc(&t.root);
+    let clear_raw = "019c4444-clear-ended";
+    let clear_sid = format!("codex:{clear_raw}");
+    codex_hook(
+        codex_clear_proc.id(),
+        clear_raw,
+        json!({ "hook_event_name": "SessionStart", "source": "startup" }),
+    );
+    let clear_acq = codex_clear_runner.run_job(&JobSpec {
+        cwd: &app,
+        prog: TCAS,
+        args: &["lease", "acquire", "src/auth/", "--brief", "Codex clear handoff"],
+        env_set: &[("TCAS_HOME", t.home.to_str().unwrap()), ("CODEX_SESSION_ID", clear_raw)],
+        env_unset: &["TCAS_SESSION", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"],
+        stdin_bytes: b"",
+    });
+    assert_eq!(clear_acq.code, 0, "{}\n{}", clear_acq.out, clear_acq.err);
+    let clear_patch = "*** Begin Patch\n*** Update File: src/auth/y.ts\n@@\n-y\n+y-from-clear\n*** End Patch";
+    assert!(
+        codex_hook(
+            codex_clear_proc.id(),
+            clear_raw,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_use_id": "call_clear_1",
+                "tool_input": { "command": clear_patch }
+            }),
+        )
+        .is_null()
+    );
+    std::fs::write(app.join("src/auth/y.ts"), "y-from-clear\n").unwrap();
+    codex_hook(
+        codex_clear_proc.id(),
+        clear_raw,
+        json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "apply_patch",
+            "tool_use_id": "call_clear_1",
+            "tool_input": { "command": clear_patch },
+            "tool_response": "Success."
+        }),
+    );
+    codex_hook(
+        codex_clear_proc.id(),
+        clear_raw,
+        json!({ "hook_event_name": "SessionEnd", "reason": "clear" }),
+    );
+    codex_clear_runner.close_stdin();
+    let _ = codex_clear_proc.kill();
+    let _ = codex_clear_proc.wait();
+
+    assert_eq!(run_orchestrator(&clear_sid, &["commit", "-m", "feat: clear post-end commit"]).code, 0);
+    assert_eq!(run_orchestrator(&clear_sid, &["lease", "release", "--all"]).code, 0);
+    assert!(!leases(&t).iter().any(|l| l.0 == clear_sid));
+    assert_eq!(session_row_all(&clear_sid)["state"], "ended");
+
+    // Wait past liveness tick (1s) to confirm none of the ended sessions turned into active zombies.
+    std::thread::sleep(Duration::from_millis(1400));
+    for sid in [ended_sid.as_str(), nopid_sid, clear_sid.as_str()] {
+        assert_eq!(session_row_all(sid)["state"], "ended", "session {sid} must stay ended");
+    }
+}

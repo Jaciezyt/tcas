@@ -707,3 +707,122 @@ fn stalled_single_source_of_truth_and_watermark_lifecycle() {
         assert_eq!(l_clean.stalled_at, None, "holder resuming activity must clear stalled_at");
     }
 }
+
+#[test]
+fn identify_allows_non_session_proxy_without_resurrecting_ended_and_blocks_cross_session_spoof() {
+    let h = Harness::new("identify-proxy", "");
+    let worker_a_pid = 41_001;
+    let worker_a_start = 100_000;
+    let worker_b_pid = 41_002;
+    let worker_b_start = 200_000;
+    let orch_pid = 41_099;
+    let orch_start = 50_000;
+
+    // Seed live session A (with pid A) and idle/ended session B (with pid B).
+    h.hook(json!({
+        "harness": "claude",
+        "event": "session_start",
+        "session": "sess-a",
+        "cwd": h.repo,
+        "pid": worker_a_pid,
+        "pidStartedAt": worker_a_start,
+        "source": "startup"
+    }));
+    h.hook(json!({
+        "harness": "codex",
+        "event": "session_start",
+        "session": "sess-b",
+        "cwd": h.repo,
+        "pid": worker_b_pid,
+        "pidStartedAt": worker_b_start,
+        "source": "startup"
+    }));
+    h.hook(json!({
+        "harness": "codex",
+        "event": "stop",
+        "session": "sess-b",
+        "cwd": h.repo,
+        "pid": worker_b_pid,
+        "pidStartedAt": worker_b_start
+    }));
+
+    let before_idle = store::session(&h.daemon.db(), "codex:sess-b").unwrap().unwrap();
+    assert_eq!(before_idle.state, SessionState::Idle);
+    assert_eq!(before_idle.pid, Some(worker_b_pid));
+
+    // 1. Descendant of session A trying to act as codex:sess-b is rejected.
+    {
+        let conn = h.daemon.db();
+        let err = tcasd::daemon::identify(
+            &conn,
+            &h.daemon.home,
+            Some("codex:sess-b"),
+            &[tcas_core::proto::ProcId { pid: worker_a_pid, started_at: worker_a_start }],
+            "/tmp",
+            before_idle.last_seen_at + 5_000,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("belongs to another process; a session may not act as another session"),
+            "{}",
+            err.message
+        );
+    }
+
+    // 2. External orchestrator (ancestors match no registered session) acts on idle codex:sess-b
+    // without mutating its state, pid, cwd, or last_seen_at.
+    {
+        let conn = h.daemon.db();
+        let caller = tcasd::daemon::identify(
+            &conn,
+            &h.daemon.home,
+            Some("codex:sess-b"),
+            &[tcas_core::proto::ProcId { pid: orch_pid, started_at: orch_start }],
+            "/tmp",
+            before_idle.last_seen_at + 5_000,
+        )
+        .unwrap();
+        assert_eq!(caller, Caller::Session("codex:sess-b".into()));
+        let after_idle = store::session(&conn, "codex:sess-b").unwrap().unwrap();
+        assert_eq!(after_idle.state, SessionState::Idle);
+        assert_eq!(after_idle.pid, Some(worker_b_pid));
+        assert_eq!(after_idle.pid_started_at, Some(worker_b_start));
+        assert_eq!(after_idle.cwd, before_idle.cwd);
+        assert_eq!(after_idle.last_seen_at, before_idle.last_seen_at);
+    }
+
+    // 3. End codex:sess-b, then verify external orchestrator still resolves Caller::Session
+    // without resurrecting codex:sess-b or wiping its pid.
+    h.hook(json!({
+        "harness": "codex",
+        "event": "session_end",
+        "session": "sess-b",
+        "cwd": h.repo,
+        "pid": worker_b_pid,
+        "pidStartedAt": worker_b_start,
+        "source": "exit"
+    }));
+    let before_ended = store::session(&h.daemon.db(), "codex:sess-b").unwrap().unwrap();
+    assert_eq!(before_ended.state, SessionState::Ended);
+    assert!(before_ended.ended_at.is_some());
+
+    {
+        let conn = h.daemon.db();
+        let caller = tcasd::daemon::identify(
+            &conn,
+            &h.daemon.home,
+            Some("codex:sess-b"),
+            &[tcas_core::proto::ProcId { pid: orch_pid, started_at: orch_start }],
+            "/tmp",
+            before_ended.last_seen_at + 10_000,
+        )
+        .unwrap();
+        assert_eq!(caller, Caller::Session("codex:sess-b".into()));
+        let after_ended = store::session(&conn, "codex:sess-b").unwrap().unwrap();
+        assert_eq!(after_ended.state, SessionState::Ended);
+        assert_eq!(after_ended.ended_at, before_ended.ended_at);
+        assert_eq!(after_ended.pid, Some(worker_b_pid));
+        assert_eq!(after_ended.pid_started_at, Some(worker_b_start));
+        assert_eq!(after_ended.last_seen_at, before_ended.last_seen_at);
+    }
+}

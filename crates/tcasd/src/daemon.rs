@@ -209,9 +209,26 @@ pub fn harness_of(id: &str) -> String {
     }
 }
 
+fn matched_ancestor(
+    row: &store::SessionRow,
+    ancestors: &[tcas_core::proto::ProcId],
+) -> Option<tcas_core::proto::ProcId> {
+    let pid = row.pid?;
+    match row.pid_started_at {
+        Some(st) => ancestors.iter().find(|a| a.pid == pid && (a.started_at - st).abs() <= 1).copied(),
+        None => ancestors.iter().find(|a| a.pid == pid).copied(),
+    }
+}
+
 /// Works out who sent a request (harness.md section 2) and records that the
-/// session was seen. A session's request brings it back to `active` and
+/// session was seen. A session's own request brings it back to `active` and
 /// readopts its orphaned leases (leases.md section 6, invariant 6).
+///
+/// An explicit `TCAS_SESSION` targeting another process's session is still
+/// refused when the caller descends from any other registered session, but is
+/// permitted as an external proxy for non-session callers (e.g. an outer
+/// orchestrator such as `atcd` or a user terminal) without mutating the
+/// target session's lifecycle state or resurrecting an `ended` session.
 pub fn identify(
     c: &Connection,
     home: &Home,
@@ -223,6 +240,8 @@ pub fn identify(
     // A subagent's command (AGY gives it its own ID, harness.md section 10)
     // runs as its live parent, and does not move the parent's directory.
     let mut subagent = false;
+    let mut external_proxy = false;
+    let mut seen_pid = None;
     let sid = match session.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => {
             let aliased: Option<String> = c
@@ -235,17 +254,21 @@ pub fn identify(
                 .ok();
             subagent = aliased.is_some();
             let resolved = aliased.unwrap_or_else(|| s.to_string());
-            if let Some(row) = store::session(c, &resolved)?
-                && let Some(pid) = row.pid
-            {
-                let matches_ancestor = match row.pid_started_at {
-                    Some(st) => ancestors.iter().any(|a| a.pid == pid && (a.started_at - st).abs() <= 1),
-                    None => ancestors.iter().any(|a| a.pid == pid),
-                };
-                if !matches_ancestor {
-                    return Err(Fail::refused(format!(
-                        "session {resolved} belongs to another process; a session may not act as another session"
-                    )));
+            if let Some(row) = store::session(c, &resolved)? {
+                let matched = matched_ancestor(&row, ancestors);
+                if matched.is_none() && (row.pid.is_some() || row.state.is_ended()) {
+                    let caller_is_other_session = !ancestors.is_empty()
+                        && store::sessions(c)?
+                            .iter()
+                            .any(|other| other.id != resolved && matched_ancestor(other, ancestors).is_some());
+                    if caller_is_other_session {
+                        return Err(Fail::refused(format!(
+                            "session {resolved} belongs to another process; a session may not act as another session"
+                        )));
+                    }
+                    external_proxy = true;
+                } else if row.state.is_ended() {
+                    seen_pid = matched;
                 }
             }
             Some(resolved)
@@ -316,8 +339,10 @@ pub fn identify(
         }
     };
     let Some(sid) = sid else { return Ok(Caller::User) };
-    let cwd = if subagent { None } else { Some(cwd) };
-    seen(c, home, &sid, &Seen { cwd, pid: None, create: true, activate: true, via: "cli" }, now)?;
+    if !external_proxy {
+        let cwd = if subagent { None } else { Some(cwd) };
+        seen(c, home, &sid, &Seen { cwd, pid: seen_pid, create: true, activate: true, via: "cli" }, now)?;
+    }
     Ok(Caller::Session(sid))
 }
 

@@ -48,6 +48,9 @@ fn require_brief(env: &Env, inputs: &[String], brief: &Option<String>) -> R<()> 
 pub fn acquire(env: &mut Env, req: &Request) -> R<Value> {
     let a: AcquireArgs = args(req)?;
     let sid = env.caller.require_session("tcas lease acquire")?.to_string();
+    if store::session(env.c, &sid)?.is_some_and(|s| s.state.is_ended()) {
+        return Err(Fail::refused(format!("session {sid} has ended")));
+    }
     if a.paths.is_empty() {
         return Err(Fail::bad("give the paths to acquire"));
     }
@@ -118,6 +121,9 @@ pub fn wait(d: &'static Daemon, req: &Request, stream: &UnixStream) -> R<(Value,
     let ((sid, acq, deadline, started_at, granted_at, granted_event_seq, cwd, brief_sanitized, holder_keys, turn), freed) =
         with_tx_inner_freed(d, req, summary, |env| {
             let sid = env.caller.require_session("tcas lease wait")?.to_string();
+            if store::session(env.c, &sid)?.is_some_and(|s| s.state.is_ended()) {
+                return Err(Fail::refused(format!("session {sid} has ended")));
+            }
             let turn = engine::session_turn(env.c, &sid);
             if a.paths.is_empty() {
                 return Err(Fail::bad("give the paths to wait for"));
